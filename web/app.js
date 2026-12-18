@@ -296,6 +296,12 @@ function avatar(u, withStatus) {
   const name = u ? u.name : '?';
   const letters = name.trim().split(/\s+/).slice(0, 2).map((w) => [...w][0] || '').join('').toUpperCase();
   const el = h('span', { class: 'av', style: `--hue:${hue(u ? u.id : 0)}`, 'aria-hidden': 'true' }, letters);
+  if (u && u.avatar) {
+    // Shown over the letters; if it cannot load, the letters stay.
+    const img = h('img', { src: '/avatars/' + encodeURIComponent(u.avatar), alt: '' });
+    img.addEventListener('error', () => img.remove());
+    el.append(img);
+  }
   if (withStatus && u) el.append(h('i', { class: 'status' + (S.online.has(u.id) ? ' on' : '') }));
   return el;
 }
@@ -313,6 +319,47 @@ async function api(path, body) {
   let data = {};
   try { data = await res.json(); } catch { /* empty body */ }
   if (!res.ok) throw new Error(data.error || 'Something went wrong (' + res.status + ').');
+  return data;
+}
+
+// A picture cut to a 256 × 256 square from its middle, small enough to send.
+async function squarePicture(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, no) => {
+      const i = new Image();
+      i.onload = () => ok(i);
+      i.onerror = () => no(new Error('Spot cannot read that picture. Use a PNG, JPEG, WebP or GIF file.'));
+      i.src = url;
+    });
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    if (!side) throw new Error('That picture is empty.');
+    const c = document.createElement('canvas');
+    c.width = c.height = 256;
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 256, 256);
+    for (const [type, q] of [['image/webp', 0.9], ['image/png'], ['image/jpeg', 0.85]]) {
+      const b = await new Promise((r) => c.toBlob(r, type, q));
+      if (b && b.type === type && b.size <= 500 * 1024) return b;
+    }
+    throw new Error('Could not use that picture.');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Sends your profile picture (or removes it with no picture).
+async function savePicture(blob) {
+  let res;
+  try {
+    res = await fetch('/api/avatar', { method: 'POST', headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': blob ? blob.type : 'application/octet-stream' }, body: blob || '' });
+  } catch {
+    throw new Error('Could not reach the server.');
+  }
+  let data = {};
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) throw new Error(data.error || (res.status === 413 ? 'That picture is too large.' : 'Something went wrong (' + res.status + ').'));
   return data;
 }
 
@@ -1405,6 +1452,34 @@ function settingsDialog(section) {
   // ---- My account ----
   function account(pane) {
     const u = me();
+    // Shown again with the new name or picture once it is saved.
+    const redo = (user) => {
+      if (user && user.id) S.users.set(user.id, user);
+      renderMe(); renderMembers();
+      if (S.cur) renderMessages(true);
+      pane.replaceChildren();
+      account(pane);
+    };
+    const picIn = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif', hidden: true });
+    const picBtns = [];
+    const picture = async (file) => {
+      picBtns.forEach((b) => { b.disabled = true; });
+      try { redo(await savePicture(file && await squarePicture(file))); toast(file ? 'Profile picture changed.' : 'Profile picture removed.'); }
+      catch (ex) { toast(ex.message, true); picBtns.forEach((b) => { b.disabled = false; }); }
+    };
+    picIn.addEventListener('change', () => { const f = picIn.files[0]; picIn.value = ''; if (f) picture(f); });
+    const pickBtn = h('button', { class: 'btn', type: 'button', onclick: () => picIn.click() }, u && u.avatar ? 'Change picture' : 'Add picture');
+    picBtns.push(pickBtn);
+    if (u && u.avatar) picBtns.push(h('button', { class: 'btn', type: 'button', onclick: () => picture(null) }, 'Remove'));
+    const nameIn = h('input', { type: 'text', value: u ? u.name : '', maxlength: 24, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Your name' });
+    const nameSave = h('button', { class: 'btn primary', type: 'submit' }, 'Save name');
+    const nameForm = h('form', { class: 'set-form', onsubmit: async (e) => {
+      e.preventDefault();
+      if (u && nameIn.value.trim() === u.name) return;
+      nameSave.disabled = true;
+      try { const d = await api('/api/name', { name: nameIn.value }); toast('Name changed. Sign in as ' + d.name + ' from now on.'); redo(d); }
+      catch (ex) { toast(ex.message, true); nameSave.disabled = false; }
+    } }, nameIn, note('Everyone on this server sees the new name right away. It is also the name you sign in with.'), h('div', { class: 'end' }, nameSave));
     const oldP = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Current password', 'aria-label': 'Current password' });
     const newP = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'New password (8 or more characters)', 'aria-label': 'New password' });
     const save = h('button', { class: 'btn primary', type: 'submit' }, 'Change password');
@@ -1416,8 +1491,11 @@ function settingsDialog(section) {
       save.disabled = false;
     } }, oldP, newP, h('div', { class: 'end' }, save));
     pane.append(
-      u && card(null, h('div', { class: 'profile' }, avatar(u, true),
-        h('div', null, h('b', null, u.name), h('span', null, u.role + ' on ' + S.server.name)))),
+      u && card(null, h('div', { class: 'profile' },
+        h('button', { class: 'profile-pic', type: 'button', title: 'Change profile picture', 'aria-label': 'Change profile picture', onclick: () => picIn.click() }, avatar(u, true)),
+        h('div', { class: 'grow' }, h('b', null, u.name), h('span', null, u.role + ' on ' + S.server.name)),
+        h('div', { class: 'profile-acts' }, picBtns), picIn)),
+      u && card('Name', nameForm),
       card('Password', note('Changing your password signs you out on every other device.'), form),
       card('This device',
         desktop && row('Switch server', 'Go back to the start screen to host or join another server.',

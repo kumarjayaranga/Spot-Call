@@ -105,7 +105,7 @@ pub struct App {
 
 impl App {
     pub fn public_user(u: &User) -> Value {
-        json!({ "id": u.id, "name": u.name, "role": u.role, "banned": u.banned, "created": u.created })
+        json!({ "id": u.id, "name": u.name, "role": u.role, "banned": u.banned, "created": u.created, "avatar": u.avatar })
     }
 
     pub fn user(&self, id: u64) -> Option<User> {
@@ -283,6 +283,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     std::fs::create_dir_all(cfg.data_dir.join("uploads"))?;
+    std::fs::create_dir_all(cfg.data_dir.join("avatars"))?;
     let store = Store::open(&cfg.data_dir.join("ma.redb"))?;
 
     if store.channels()?.is_empty() {

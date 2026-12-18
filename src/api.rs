@@ -44,6 +44,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/password", post(password))
         .route("/api/upload", post(upload).layer(DefaultBodyLimit::max(upload_limit)))
+        .route("/api/name", post(rename))
+        .route("/api/avatar", post(set_avatar).layer(DefaultBodyLimit::max(AVATAR_MAX)))
+        .route("/avatars/:file", get(avatar_file))
         .route("/files/:id/:name", get(file))
         .route("/ws", get(ws::handler))
         .with_state(app)
@@ -215,6 +218,151 @@ async fn register(
         Some(token) => Json(json!({ "token": token })).into_response(),
         None => err(StatusCode::INTERNAL_SERVER_ERROR, "Account created, but sign-in failed. Try signing in."),
     }
+}
+
+// ---- profile --------------------------------------------------------------
+
+/// Profile pictures arrive already cut to a small square by the page.
+const AVATAR_MAX: usize = 512 * 1024;
+
+#[derive(Deserialize)]
+struct RenameReq {
+    name: String,
+}
+
+/// Changes your own name. It is also the name you sign in with.
+async fn rename(
+    State(app): S,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<RenameReq>,
+) -> Response {
+    let Some(user) = auth(&app, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in again.");
+    };
+    if !app.allow_attempt(addr.ip()) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a minute and try again.");
+    }
+    let name = match clean_name(&req.name) {
+        Ok(n) => n,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let saved: Result<User, (StatusCode, &'static str)> = tokio::task::block_in_place(|| {
+        // Same lock as new accounts, so a name cannot be taken twice.
+        let _guard = app.reg_lock.lock().unwrap();
+        let lower = name.to_lowercase();
+        let mut users = app.users.write().unwrap();
+        if users.values().any(|u| u.id != user.id && u.name.to_lowercase() == lower) {
+            return Err((StatusCode::CONFLICT, "That name is already taken."));
+        }
+        let Some(cur) = users.get_mut(&user.id) else {
+            return Err((StatusCode::UNAUTHORIZED, "Sign in again."));
+        };
+        let mut next = cur.clone();
+        next.name = name.clone();
+        app.store
+            .put_user(&next)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the name."))?;
+        *cur = next.clone();
+        Ok(next)
+    });
+    match saved {
+        Ok(u) => {
+            app.send_all(&json!({ "t": "user", "user": App::public_user(&u) }));
+            Json(App::public_user(&u)).into_response()
+        }
+        Err((code, e)) => err(code, e),
+    }
+}
+
+/// The image type, from the file's first bytes (not from what the sender says).
+fn avatar_ext(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Sets your profile picture (PNG, JPEG or WebP); an empty body removes it.
+async fn set_avatar(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(user) = auth(&app, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in again.");
+    };
+    let dir = app.cfg.data_dir.join("avatars");
+    let new = if body.is_empty() {
+        None
+    } else {
+        let Some(ext) = avatar_ext(&body) else {
+            return err(StatusCode::BAD_REQUEST, "Use a PNG, JPEG or WebP picture.");
+        };
+        let file = format!("{}.{ext}", util::rand_hex(16));
+        if tokio::fs::write(dir.join(&file), &body).await.is_err() {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the picture.");
+        }
+        Some(file)
+    };
+    let saved: Result<(User, Option<String>), ()> = tokio::task::block_in_place(|| {
+        let mut users = app.users.write().unwrap();
+        let cur = users.get_mut(&user.id).ok_or(())?;
+        let mut next = cur.clone();
+        let old = std::mem::replace(&mut next.avatar, new.clone());
+        app.store.put_user(&next).map_err(|_| ())?;
+        *cur = next.clone();
+        Ok((next, old))
+    });
+    match saved {
+        Ok((u, old)) => {
+            if let Some(old) = old.filter(|o| avatar_name_ok(o)) {
+                let _ = tokio::fs::remove_file(dir.join(old)).await;
+            }
+            app.send_all(&json!({ "t": "user", "user": App::public_user(&u) }));
+            Json(App::public_user(&u)).into_response()
+        }
+        Err(()) => {
+            if let Some(f) = new {
+                let _ = tokio::fs::remove_file(dir.join(f)).await;
+            }
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the picture.")
+        }
+    }
+}
+
+/// Only names this server made: 32 hex digits and a known extension.
+fn avatar_name_ok(file: &str) -> bool {
+    match file.split_once('.') {
+        Some((id, ext)) => id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(ext, "png" | "jpg" | "webp"),
+        None => false,
+    }
+}
+
+async fn avatar_file(State(app): S, AxPath(file): AxPath<String>) -> Response {
+    if !avatar_name_ok(&file) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(app.cfg.data_dir.join("avatars").join(&file)).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match file.rsplit('.').next() {
+        Some("png") => "image/png",
+        Some("jpg") => "image/jpeg",
+        _ => "image/webp",
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            // A new picture gets a new name, so this one never changes.
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

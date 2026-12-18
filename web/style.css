@@ -181,7 +181,8 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
   background: hsl(var(--hue) 46% 46%);
   transition: box-shadow .12s;
 }
-.av .status { position: absolute; right: -1px; bottom: -1px; width: 30%; height: 30%; border-radius: 50%; background: var(--faint); box-shadow: 0 0 0 2px var(--side); }
+.av img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; background: var(--side); }
+.av .status { z-index: 1; position: absolute; right: -1px; bottom: -1px; width: 30%; height: 30%; border-radius: 50%; background: var(--faint); box-shadow: 0 0 0 2px var(--side); }
 .av .status.on { background: var(--ok); }
 
 /* ---- chat --------------------------------------------------------------- */
@@ -356,6 +357,10 @@ input.switch:disabled { opacity: .45; cursor: default; }
 .toggle small { display: block; color: var(--muted); font-weight: 400; }
 .profile { display: flex; align-items: center; gap: 14px; }
 .profile .av { --s: 64px; }
+.profile .grow { flex: 1; min-width: 0; }
+.profile-pic { padding: 0; border: 0; background: none; border-radius: 50%; cursor: pointer; }
+.profile-pic:hover .av, .profile-pic:focus-visible .av { box-shadow: 0 0 0 3px var(--accent); }
+.profile-acts { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .profile b { font-size: 19px; display: block; }
 .profile span { color: var(--muted); font-size: 13.5px; }
 .viewer { position: absolute; inset: 0; display: flex; flex-direction: column; background: rgb(0 0 0 / .88); animation: fade .15s; }

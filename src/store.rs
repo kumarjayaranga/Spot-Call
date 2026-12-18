@@ -44,6 +44,10 @@ pub struct User {
     #[serde(default)]
     pub banned: bool,
     pub created: u64,
+    /// Profile picture: a file in the data folder's "avatars" folder
+    /// (32 hex digits and an image extension).
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -167,6 +171,7 @@ impl Store {
             role,
             banned: false,
             created: now,
+            avatar: None,
         };
         {
             let mut t = w.open_table(USERS)?;
