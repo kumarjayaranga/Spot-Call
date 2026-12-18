@@ -1,5 +1,7 @@
 <p align="center"><img src="assets/readme-banner.gif" alt="Spot" width="640"></p>
 
+<p align="center"><a href="https://github.com/kumarjayaranga/Spot-Call/releases/latest/download/Spot.exe"><b>⬇ Download Spot for Windows</b></a><br><sub>Run <code>Spot.exe</code> and click <b>Install</b>. The green Code → Download ZIP button gives only the source code.</sub></p>
+
 # Spot
 
 A small, open-source community chat program. One person hosts the server
