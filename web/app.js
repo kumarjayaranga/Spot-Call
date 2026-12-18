@@ -2531,6 +2531,34 @@ function peer(uid, initiator) {
   return p;
 }
 
+// Browsers start sending video at about 300 kbps and only slowly find out
+// how much more the network takes, so a picture starts tiny and blurry for
+// many seconds. This asks for a quicker start; on a slow network the
+// browser still comes down within a second or two. The value is read from
+// the other side's description, so each side sets it on what it receives.
+const START_KBPS = 1500;
+const VIDEO_CODECS = /^(VP8|VP9|H264|H265|AV1)\//i;
+function fastStart(desc) {
+  if (!desc || typeof desc.sdp !== 'string' || desc.sdp.includes('x-google-start-bitrate')) return desc;
+  const nl = desc.sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = desc.sdp.split(nl);
+  const pts = new Set();
+  for (const l of lines) {
+    const m = /^a=rtpmap:(\d+) (\S+)/.exec(l);
+    if (m && VIDEO_CODECS.test(m[2])) pts.add(m[1]);
+  }
+  if (!pts.size) return desc;
+  const hasFmtp = new Set(lines.map((l) => (/^a=fmtp:(\d+) /.exec(l) || [])[1]).filter(Boolean));
+  const out = [];
+  for (const l of lines) {
+    const f = /^a=fmtp:(\d+) /.exec(l);
+    out.push(f && pts.has(f[1]) ? l + ';x-google-start-bitrate=' + START_KBPS : l);
+    const r = /^a=rtpmap:(\d+) /.exec(l);
+    if (r && pts.has(r[1]) && !hasFmtp.has(r[1])) out.push('a=fmtp:' + r[1] + ' x-google-start-bitrate=' + START_KBPS);
+  }
+  return { type: desc.type, sdp: out.join(nl) };
+}
+
 async function onSignal(m) {
   if (!V.channel || !V.stream) return;
   const d = m.data || {};
@@ -2544,7 +2572,7 @@ async function onSignal(m) {
   const p = peer(m.from, false);
   try {
     if (d.sdp) {
-      await p.pc.setRemoteDescription(d.sdp);
+      await p.pc.setRemoteDescription(fastStart(d.sdp));
       p.remote = true;
       for (const c of p.queue.splice(0)) await p.pc.addIceCandidate(c).catch(() => {});
       if (d.sdp.type === 'offer') {
@@ -2881,7 +2909,8 @@ async function peerStats(uid, p) {
     } else if (s.type === 'outbound-rtp' && slot != null) {
       out.out[slot] = { w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond,
         bps: perSec(uid + '|out' + slot + '|b', (s.bytesSent || 0) * 8, s.timestamp),
-        why: s.qualityLimitationReason };
+        why: s.qualityLimitationReason, target: s.targetBitrate,
+        cap: slot === 1 || slot === 2 ? sendLimits(slot).br : null };
     } else if (s.type === 'remote-inbound-rtp') {
       const sl = [...r.values()].find((o) => o.id === s.localId);
       const k = sl ? slotOf.get(String(sl.mid)) : null;
@@ -2938,7 +2967,9 @@ async function statsTick() {
         const ao = outs.map((s) => s.out[aslot]).filter(Boolean);
         const rl = outs.map((s) => s.remoteLoss[showVideo ? vslot : aslot]).filter(Boolean);
         const best = vo.reduce((a, b) => ((b.fps || 0) > (a.fps || 0) ? b : a), vo[0] || null);
-        const whys = vo.map((x) => x.why).filter((x) => x && x !== 'none');
+        // The browser also says "bandwidth" when the picture is only at
+        // Spot's own quality limit; that is not the network holding it back.
+        const whys = vo.filter((x) => x.why === 'cpu' || (x.why === 'bandwidth' && x.target > 0 && x.cap > 0 && x.target < x.cap * 0.85)).map((x) => x.why);
         v = { w: best && best.w, h: best && best.h, fps: best && best.fps,
           why: whys.includes('cpu') ? 'cpu' : whys[0] || null,
           want: showVideo ? (screen ? prefs.screenFps : prefs.camFps) : null,
