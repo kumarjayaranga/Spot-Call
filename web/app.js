@@ -1463,33 +1463,47 @@ function settingsDialog(section) {
   // ---- My account ----
   function account(pane) {
     const u = me();
-    // Shown again with the new name or picture once it is saved.
-    const redo = (user) => {
+    // The profile card is drawn again after a change; the forms below keep
+    // what was typed in them.
+    const top = h('div', { class: 'set-stack' });
+    let picBusy = false;
+    const picIn = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif', hidden: true });
+    const pickPicture = () => { if (!picBusy) picIn.click(); };
+    const drawProfile = () => {
+      const cur = me();
+      if (!cur) return top.replaceChildren();
+      const btns = [h('button', { class: 'btn', type: 'button', disabled: picBusy, onclick: pickPicture }, cur.avatar ? 'Change picture' : 'Add picture')];
+      if (cur.avatar) btns.push(h('button', { class: 'btn', type: 'button', disabled: picBusy, onclick: () => picture(null) }, 'Remove'));
+      top.replaceChildren(card(null, h('div', { class: 'profile' },
+        h('button', { class: 'profile-pic', type: 'button', title: 'Change profile picture', 'aria-label': 'Change profile picture', disabled: picBusy, onclick: pickPicture }, avatar(cur, true)),
+        h('div', { class: 'grow' }, h('b', null, cur.name), h('span', null, cur.role + ' on ' + S.server.name)),
+        h('div', { class: 'profile-acts' }, btns), picIn)));
+    };
+    const saved = (user) => {
       if (user && user.id) S.users.set(user.id, user);
       renderMe(); renderMembers();
       if (S.cur) renderMessages(true);
-      pane.replaceChildren();
-      account(pane);
     };
-    const picIn = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif', hidden: true });
-    const picBtns = [];
     const picture = async (file) => {
-      picBtns.forEach((b) => { b.disabled = true; });
-      try { redo(await savePicture(file && await squarePicture(file))); toast(file ? 'Profile picture changed.' : 'Profile picture removed.'); }
-      catch (ex) { toast(ex.message, true); picBtns.forEach((b) => { b.disabled = false; }); }
+      if (picBusy) return;
+      picBusy = true; drawProfile();
+      try { saved(await savePicture(file && await squarePicture(file))); toast(file ? 'Profile picture changed.' : 'Profile picture removed.'); }
+      catch (ex) { toast(ex.message, true); }
+      picBusy = false;
+      if (top.isConnected) drawProfile();
     };
     picIn.addEventListener('change', () => { const f = picIn.files[0]; picIn.value = ''; if (f) picture(f); });
-    const pickBtn = h('button', { class: 'btn', type: 'button', onclick: () => picIn.click() }, u && u.avatar ? 'Change picture' : 'Add picture');
-    picBtns.push(pickBtn);
-    if (u && u.avatar) picBtns.push(h('button', { class: 'btn', type: 'button', onclick: () => picture(null) }, 'Remove'));
+    drawProfile();
     const nameIn = h('input', { type: 'text', value: u ? u.name : '', maxlength: 24, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Your name' });
     const nameSave = h('button', { class: 'btn primary', type: 'submit' }, 'Save name');
     const nameForm = h('form', { class: 'set-form', onsubmit: async (e) => {
       e.preventDefault();
-      if (u && nameIn.value.trim() === u.name) return;
+      const cur = me();
+      if (cur && nameIn.value.trim() === cur.name) return;
       nameSave.disabled = true;
-      try { const d = await api('/api/name', { name: nameIn.value }); toast('Name changed. Sign in as ' + d.name + ' from now on.'); redo(d); }
-      catch (ex) { toast(ex.message, true); nameSave.disabled = false; }
+      try { const d = await api('/api/name', { name: nameIn.value }); toast('Name changed. Sign in as ' + d.name + ' from now on.'); saved(d); nameIn.value = d.name; drawProfile(); }
+      catch (ex) { toast(ex.message, true); }
+      nameSave.disabled = false;
     } }, nameIn, note('Everyone on this server sees the new name right away. It is also the name you sign in with.'), h('div', { class: 'end' }, nameSave));
     const oldP = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Current password', 'aria-label': 'Current password' });
     const newP = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'New password (8 or more characters)', 'aria-label': 'New password' });
@@ -1502,10 +1516,7 @@ function settingsDialog(section) {
       save.disabled = false;
     } }, oldP, newP, h('div', { class: 'end' }, save));
     pane.append(
-      u && card(null, h('div', { class: 'profile' },
-        h('button', { class: 'profile-pic', type: 'button', title: 'Change profile picture', 'aria-label': 'Change profile picture', onclick: () => picIn.click() }, avatar(u, true)),
-        h('div', { class: 'grow' }, h('b', null, u.name), h('span', null, u.role + ' on ' + S.server.name)),
-        h('div', { class: 'profile-acts' }, picBtns), picIn)),
+      top,
       u && card('Name', nameForm),
       card('Password', note('Changing your password signs you out on every other device.'), form),
       card('This device',

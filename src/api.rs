@@ -289,10 +289,14 @@ fn avatar_ext(b: &[u8]) -> Option<&'static str> {
 }
 
 /// Sets your profile picture (PNG, JPEG or WebP); an empty body removes it.
-async fn set_avatar(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
+async fn set_avatar(State(app): S, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(user) = auth(&app, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "Sign in again.");
     };
+    // Every change goes out to everyone online, so it is limited.
+    if !app.allow_attempt(addr.ip()) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Too many changes. Wait a minute and try again.");
+    }
     let dir = app.cfg.data_dir.join("avatars");
     let new = if body.is_empty() {
         None

@@ -221,7 +221,7 @@ async fn run(socket: WebSocket, app: Arc<App>, addr: SocketAddr) {
 
 /// Everything a client needs to draw the interface after connecting.
 /// How this client reaches the call relay, if it can.
-fn turn_for(app: &App, addr: SocketAddr) -> Option<Value> {
+fn turn_for(app: &App, addr: SocketAddr, uid: u64) -> Option<Value> {
     let t = app.turn.as_ref()?;
     let url = match addr.ip() {
         // The host PC itself.
@@ -234,7 +234,8 @@ fn turn_for(app: &App, addr: SocketAddr) -> Option<Value> {
         // On the local network, calls connect directly.
         _ => return None,
     };
-    Some(json!({ "urls": url, "username": t.user, "credential": t.pass }))
+    let (username, credential) = t.credential(uid);
+    Some(json!({ "urls": url, "username": username, "credential": credential }))
 }
 
 fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
@@ -254,7 +255,7 @@ fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
         "last": last,
         "voice": app.voice_list(),
         "ice": app.cfg.ice,
-        "turn": turn_for(app, addr),
+        "turn": turn_for(app, addr, me.id),
         "max_upload_mb": app.cfg.max_upload_mb,
         "https_port": if app.https_on { app.cfg.https_port } else { None },
         "port": app.cfg.port,

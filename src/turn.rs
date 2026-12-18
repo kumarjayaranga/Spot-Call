@@ -11,10 +11,14 @@
 //! The relays only pass data between each other: every relay address is on
 //! 127.0.0.1, and a relay sends only to another live relay. So the relay
 //! cannot be used to reach anything else, on this PC or on the internet.
+//!
+//! Every member gets their own sign-in for it (their user id, and a password
+//! derived from it), checked against the member list on every request, so a
+//! banned member loses the relay too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -23,8 +27,14 @@ use tokio::time::Instant;
 
 const MAGIC: u32 = 0x2112_A442;
 const REALM: &str = "spot";
-/// At most this many relays at the same time (one per person and call link).
-const MAX_RELAYS: usize = 96;
+/// At most this many relays at the same time. A browser makes one per call
+/// link and network adapter: a full call (12 people) with up to three
+/// adapters each fits.
+const MAX_RELAYS: usize = 12 * 11 * 3;
+/// At most this many for one member.
+const MAX_PER_USER: usize = 11 * 3;
+/// At most this many connections to the relay at the same time.
+const MAX_CONNECTIONS: usize = 1024;
 const LIFETIME: u32 = 600;
 const PERMISSION: Duration = Duration::from_secs(300);
 /// A connection that has no relay is closed after this long.
@@ -59,45 +69,74 @@ const A_TRANSPORT: u16 = 0x0019;
 const A_MAPPED: u16 = 0x0020;
 const A_FINGERPRINT: u16 = 0x8028;
 
-/// What the pages need to use the relay.
+/// Who may use the relay: given a user id, whether they may (exists, not banned).
+type Check = Box<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// The running relay.
 pub struct Turn {
     /// The TCP port on 127.0.0.1.
     pub port: u16,
-    pub user: String,
-    pub pass: String,
+    shared: Arc<Shared>,
+}
+
+impl Turn {
+    /// The sign-in for one member: their user id, and a password only this
+    /// server can work out.
+    pub fn credential(&self, uid: u64) -> (String, String) {
+        let user = uid.to_string();
+        let pass = password(&self.shared.secret, &user);
+        (user, pass)
+    }
+
+    /// Sets who may use the relay. Until it is set, nobody may.
+    pub fn set_check(&self, check: impl Fn(u64) -> bool + Send + Sync + 'static) {
+        let _ = self.shared.check.set(Box::new(check));
+    }
 }
 
 struct Shared {
-    user: String,
-    /// MD5(user:realm:password), the key of the long-term credential.
-    key: [u8; 16],
+    secret: [u8; 20],
     nonce: String,
-    /// Ports of the live relays, all on 127.0.0.1.
-    relays: Mutex<HashSet<u16>>,
+    check: OnceLock<Check>,
+    /// The live relays, all on 127.0.0.1: port -> the member using it.
+    relays: Mutex<HashMap<u16, u64>>,
+    connections: Arc<tokio::sync::Semaphore>,
 }
 
-/// Starts the relay on a free port of 127.0.0.1, with a new password.
+fn password(secret: &[u8], user: &str) -> String {
+    crate::util::hex(&hmac_sha1(secret, user.as_bytes()))
+}
+
+/// Starts the relay on a free port of 127.0.0.1.
 pub async fn start() -> std::io::Result<Turn> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
-    let user = "spot".to_string();
-    let pass = crate::util::rand_hex(16);
-    let key = md5(format!("{user}:{REALM}:{pass}").as_bytes());
-    let shared = Arc::new(Shared { user: user.clone(), key, nonce: crate::util::rand_hex(8), relays: Mutex::new(HashSet::new()) });
+    let mut secret = [0u8; 20];
+    getrandom::getrandom(&mut secret).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let shared = Arc::new(Shared {
+        secret,
+        nonce: crate::util::rand_hex(8),
+        check: OnceLock::new(),
+        relays: Mutex::new(HashMap::new()),
+        connections: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+    });
+    let sh = shared.clone();
     tokio::spawn(async move {
         loop {
+            let Ok(permit) = sh.connections.clone().acquire_owned().await else { return };
             match listener.accept().await {
                 Ok((stream, peer)) => {
-                    let sh = shared.clone();
+                    let sh = sh.clone();
                     tokio::spawn(async move {
                         let _ = serve(stream, peer, sh).await;
+                        drop(permit);
                     });
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
     });
-    Ok(Turn { port, user, pass })
+    Ok(Turn { port, shared })
 }
 
 fn md5(data: &[u8]) -> [u8; 16] {
@@ -125,7 +164,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// Relay addresses this relay may send to: another live relay.
 fn is_relay(sh: &Shared, to: SocketAddr) -> bool {
-    to.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && sh.relays.lock().unwrap().contains(&to.port())
+    to.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && sh.relays.lock().unwrap().contains_key(&to.port())
 }
 
 // ---- messages ---------------------------------------------------------------
@@ -343,9 +382,13 @@ async fn serve(stream: TcpStream, peer: SocketAddr, sh: Arc<Shared>) -> std::io:
         }
     });
     let mut relay: Option<Relay> = None;
+    // The member this connection signed in as (fixed by the first request).
+    let mut who: Option<u64> = None;
+    // A connection that never gets a relay is closed after IDLE.
+    let idle = Instant::now() + IDLE;
     let result = async {
         loop {
-            let deadline = relay.as_ref().map(|r| r.expires).unwrap_or_else(|| Instant::now() + IDLE);
+            let deadline = relay.as_ref().map(|r| r.expires).unwrap_or(idle);
             let frame = match tokio::time::timeout_at(deadline, read_frame(&mut rd)).await {
                 Ok(f) => f?,
                 // The relay ran out, or nothing was asked for.
@@ -363,7 +406,7 @@ async fn serve(stream: TcpStream, peer: SocketAddr, sh: Arc<Shared>) -> std::io:
                 continue;
             }
             let Some(msg) = Msg::parse(&frame) else { continue };
-            if let Some(reply) = handle(&msg, peer, &sh, &mut relay, &tx).await {
+            if let Some(reply) = handle(&msg, peer, &sh, &mut relay, &mut who, &tx).await {
                 if tx.send(reply).await.is_err() {
                     return Ok(());
                 }
@@ -383,6 +426,7 @@ async fn handle(
     peer: SocketAddr,
     sh: &Arc<Shared>,
     relay: &mut Option<Relay>,
+    who: &mut Option<u64>,
     tx: &mpsc::Sender<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     let method = msg.kind & 0x3EEF;
@@ -424,10 +468,21 @@ async fn handle(
     if msg.text(A_NONCE) != Some(sh.nonce.as_str()) {
         return unauthorized(438, "Stale Nonce");
     }
-    if msg.text(A_USERNAME) != Some(sh.user.as_str()) || msg.text(A_REALM) != Some(REALM) || !msg.integrity_ok(&sh.key) {
+    let user = msg.text(A_USERNAME).unwrap_or_default();
+    let Ok(uid) = user.parse::<u64>() else {
+        return unauthorized(401, "Unauthorized");
+    };
+    let key = md5(format!("{user}:{REALM}:{}", password(&sh.secret, user)).as_bytes());
+    if msg.text(A_REALM) != Some(REALM) || !msg.integrity_ok(&key) {
         return unauthorized(401, "Unauthorized");
     }
-    let key = Some(&sh.key[..]);
+    // Checked every time: a member banned meanwhile loses the relay at the
+    // next refresh (Chrome refreshes every few minutes).
+    if !sh.check.get().is_some_and(|c| c(uid)) || who.is_some_and(|w| w != uid) {
+        return Some(Out::new(method | ERROR, msg.tid).error(441, "Wrong Credentials").finish(Some(&key)));
+    }
+    *who = Some(uid);
+    let key = Some(&key[..]);
     let fail = |code: u16, reason: &str| Some(Out::new(method | ERROR, msg.tid).error(code, reason).finish(key));
 
     match method {
@@ -438,8 +493,11 @@ async fn handle(
             if msg.get(A_TRANSPORT).and_then(|v| v.first()) != Some(&17) {
                 return fail(442, "Unsupported Transport Protocol");
             }
-            if sh.relays.lock().unwrap().len() >= MAX_RELAYS {
-                return fail(486, "Allocation Quota Reached");
+            {
+                let relays = sh.relays.lock().unwrap();
+                if relays.len() >= MAX_RELAYS || relays.values().filter(|u| **u == uid).count() >= MAX_PER_USER {
+                    return fail(486, "Allocation Quota Reached");
+                }
             }
             let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await else {
                 return fail(508, "Insufficient Capacity");
@@ -449,7 +507,7 @@ async fn handle(
             };
             let sock = Arc::new(sock);
             let perms = Arc::new(Mutex::new(Perms::default()));
-            sh.relays.lock().unwrap().insert(addr.port());
+            sh.relays.lock().unwrap().insert(addr.port(), uid);
             let task = tokio::spawn(relay_in(sock.clone(), perms.clone(), tx.clone()));
             *relay = Some(Relay { sock, port: addr.port(), perms, task, expires: Instant::now() + Duration::from_secs(LIFETIME as u64) });
             Some(

@@ -358,6 +358,8 @@ input.switch:disabled { opacity: .45; cursor: default; }
 .profile { display: flex; align-items: center; gap: 14px; }
 .profile .av { --s: 64px; }
 .profile .grow { flex: 1; min-width: 0; }
+.set-stack { display: contents; }
+.profile-pic:disabled { cursor: progress; opacity: .7; }
 .profile-pic { padding: 0; border: 0; background: none; border-radius: 50%; cursor: pointer; }
 .profile-pic:hover .av, .profile-pic:focus-visible .av { box-shadow: 0 0 0 3px var(--accent); }
 .profile-acts { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }

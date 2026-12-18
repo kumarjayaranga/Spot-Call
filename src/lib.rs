@@ -355,6 +355,12 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         pending: Mutex::new(HashMap::new()),
     });
 
+    // The call relay serves members who exist and are not banned.
+    if let Some(t) = &app.turn {
+        let weak = Arc::downgrade(&app);
+        t.set_check(move |uid| weak.upgrade().and_then(|a| a.user(uid)).is_some_and(|u| !u.banned));
+    }
+
     let router = api::router(app.clone());
     let svc = router.clone().into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {

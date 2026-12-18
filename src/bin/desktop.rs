@@ -543,6 +543,8 @@ struct Shell {
     updater: updater::Updater,
     /// A native question is open (the window stays usable behind it).
     prompting: bool,
+    /// Failed tries to open the window in a row (see show).
+    open_tries: u32,
     /// Started for an invite link while hosting is on: host once joined.
     host_after_join: bool,
     /// Host without showing the own server's page (the joined one stays).
@@ -822,17 +824,21 @@ impl Shell {
         };
         // Right after an update the old copy's web view may still be closing,
         // and it was started with other options: try again for a few seconds.
-        for attempt in 1.. {
-            match self.create_window(target, &url) {
-                Ok(()) => break,
-                Err(e) if attempt < 12 => {
-                    self.log(&format!("could not open the window yet: {e}"));
+        // The next try comes as a new Show, so the program keeps responding.
+        match self.create_window(target, &url) {
+            Ok(()) => self.open_tries = 0,
+            Err(e) if self.open_tries < 12 => {
+                self.open_tries += 1;
+                self.log(&format!("could not open the window yet: {e}"));
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(500));
-                }
-                Err(e) => {
-                    self.log(&format!("could not open the window: {e}"));
-                    break;
-                }
+                    let _ = proxy.send_event(Ev::Show);
+                });
+            }
+            Err(e) => {
+                self.open_tries = 0;
+                self.log(&format!("could not open the window: {e}"));
             }
         }
     }
@@ -2082,6 +2088,7 @@ fn main() {
         wake_port,
         updater,
         prompting: false,
+        open_tries: 0,
         host_after_join: false,
         host_quiet: false,
         notify_declined: None,
