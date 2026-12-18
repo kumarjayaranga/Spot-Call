@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/readme-banner.webp" alt="Spot" width="640"></p>
+<p align="center"><img src="assets/readme-banner.gif" alt="Spot" width="640"></p>
 
 # Spot
 
