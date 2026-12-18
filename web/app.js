@@ -2455,7 +2455,7 @@ function closePeer(uid, p) {
 
 function voiceTeardown() {
   V.gen++;
-  closePop();
+  closePop(); closeQuality();
   for (const [uid, p] of [...V.peers]) closePeer(uid, p);
   for (const t of [V.cam, V.screen, V.screenAudio]) if (t) t.stop();
   if (V.chain) V.chain.stop();
@@ -2819,10 +2819,82 @@ function applyScreenQuality() {
   V.screenCap.told = more;
 }
 
+// ---- quality menu in the call view ----
+// Camera and screen-share size and frame rate, changed during a call
+// without opening Settings. The same settings as Settings → Video and
+// Screen share, applied the same way.
+function closeQuality() {
+  const q = V.qpop;
+  if (!q) return;
+  V.qpop = null;
+  clearInterval(q.timer);
+  const hadFocus = q.el.contains(document.activeElement);
+  q.el.remove();
+  q.btn.setAttribute('aria-expanded', 'false');
+  q.btn.classList.remove('active');
+  document.removeEventListener('mousedown', q.away, true);
+  document.removeEventListener('keydown', q.key, true);
+  window.removeEventListener('resize', closeQuality);
+  if (hadFocus && q.btn.isConnected) q.btn.focus();
+}
+function toggleQuality(btn) {
+  if (V.qpop) return closeQuality();
+  closePop();
+  const pick = (label, key, options, after, numeric) => {
+    const s = h('select', { 'aria-label': label, onchange: () => { prefs[key] = numeric ? Number(s.value) : s.value; applyPrefs(); after(); } },
+      options.map(([v, t]) => h('option', { value: v, selected: String(prefs[key]) === String(v) }, t)));
+    return h('label', { class: 'q-row' }, h('span', null, label), s);
+  };
+  const again = h('p', { class: 'q-note warn', role: 'status', hidden: true }, SHARE_AGAIN);
+  const now = h('p', { class: 'q-note', hidden: true });
+  const paint = () => {
+    const st = V.screen && V.screen.getSettings ? V.screen.getSettings() : null;
+    now.hidden = !(st && st.width);
+    if (st && st.width) {
+      const fps = st.frameRate ? Math.round(Math.min(st.frameRate, (V.screenCap && V.screenCap.fps) || st.frameRate)) : 0;
+      now.textContent = 'Sharing now: ' + st.width + ' × ' + st.height + (fps ? ', up to ' + fps + ' FPS' : '');
+    }
+    again.hidden = !screenNeedsRestart();
+  };
+  const screenChanged = () => { applyScreenQuality(); paint(); };
+  const el = h('section', { class: 'glass pop qpop', role: 'dialog', 'aria-label': 'Video quality' },
+    h('h4', null, icon('camera', 15), 'Camera'),
+    pick('Resolution', 'camRes', Object.entries(CAM_RES).map(([k, v]) => [k, v.label]), applyCamQuality),
+    pick('Frame rate', 'camFps', CAM_FPS.map((f) => [f, f + ' FPS']), applyCamQuality, true),
+    h('h4', null, icon('screen', 15), 'Screen share'),
+    pick('Resolution', 'screenRes', Object.entries(SCREEN_RES).map(([k, v]) => [k, v.label]), screenChanged),
+    pick('Frame rate', 'screenFps', SCREEN_FPS.map((f) => [f, f + ' FPS']), screenChanged, true),
+    pick('Optimise for', 'screenHint', [['detail', 'Text and detail'], ['motion', 'Smooth motion']], screenChanged),
+    now, again,
+    h('p', { class: 'q-note' }, 'Higher settings need a faster upload: your video goes to each person separately.'));
+  const layer = $('#layer');
+  layer.append(el);
+  // Above the button, inside the window.
+  const a = btn.getBoundingClientRect(), L = layer.getBoundingClientRect();
+  const w = el.offsetWidth, ht = el.offsetHeight;
+  const x = Math.min(Math.max(L.left + 8, a.left + a.width / 2 - w / 2), L.right - w - 8);
+  const y = Math.max(L.top + 8, a.top - ht - 10);
+  el.style.left = (x - L.left) + 'px';
+  el.style.top = (y - L.top) + 'px';
+  paint();
+  const q = { el, btn, timer: setInterval(paint, 1500),
+    away: (e) => { if (!el.contains(e.target) && !btn.contains(e.target)) closeQuality(); },
+    key: (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeQuality(); } } };
+  V.qpop = q;
+  btn.setAttribute('aria-expanded', 'true');
+  btn.classList.add('active');
+  document.addEventListener('mousedown', q.away, true);
+  document.addEventListener('keydown', q.key, true);
+  window.addEventListener('resize', closeQuality);
+  const first = el.querySelector('select');
+  if (first) first.focus();
+}
+
 // ---- call view (stage) ----
 // Shows the call view in place of the chat, or the chat again.
 function setStage(on) {
   on = !!(on && V.channel);
+  if (!on) closeQuality();
   V.stage = on;
   $('#call').hidden = !on;
   $('#chat').hidden = on;
@@ -3153,9 +3225,13 @@ function wire() {
   CTRL.mic = cbtn('cbtn', toggleMute);
   CTRL.cam = cbtn('cbtn', camToggle);
   CTRL.screen = cbtn('cbtn', screenToggle);
+  CTRL.quality = cbtn('cbtn', () => toggleQuality(CTRL.quality));
+  setBtn(CTRL.quality, 'sliders', 'Video quality');
+  CTRL.quality.setAttribute('aria-haspopup', 'dialog');
+  CTRL.quality.setAttribute('aria-expanded', 'false');
   const leave = cbtn('cbtn leave', voiceLeave);
   setBtn(leave, 'leave', 'Leave call');
-  $('#callBar').append(CTRL.mic, CTRL.cam, CTRL.screen, leave);
+  $('#callBar').append(CTRL.mic, CTRL.cam, CTRL.screen, CTRL.quality, leave);
   CTRL.dockName = h('span');
   CTRL.dockCam = cbtn('ibtn', camToggle);
   CTRL.dockScreen = cbtn('ibtn', screenToggle);

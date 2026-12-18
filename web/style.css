@@ -497,3 +497,15 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
 .ch-person:hover { background: rgba(255,255,255,.04); }
 .ch-person .av { width: 24px; height: 24px; font-size: 10px; }
 .ch-person input[type=checkbox] { appearance: auto; -webkit-appearance: checkbox; width: 16px; height: 16px; flex: none; margin: 0; padding: 0; box-shadow: none; accent-color: var(--accent, #5865f2); cursor: pointer; }
+
+/* ---- quality menu in the call view ---- */
+.qpop { width: 300px; padding: 12px 14px 10px; }
+.qpop h4 { display: flex; align-items: center; gap: 7px; margin: 4px 0 6px; font-size: 12px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; color: var(--muted); }
+.qpop h4 + .q-row { border-top: 0; }
+.qpop h4:not(:first-child) { margin-top: 12px; }
+.q-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; font-size: 13.5px; font-weight: 400; color: var(--text); }
+.q-row > span { flex: 1; min-width: 0; }
+.q-row select { flex: none; width: 150px; padding-top: 6px; padding-bottom: 6px; }
+.q-note { margin: 8px 0 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.q-note.warn { color: var(--warn, #f0b232); }
+.q-note[hidden] { display: none; }
