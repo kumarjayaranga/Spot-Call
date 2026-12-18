@@ -1629,6 +1629,12 @@ function settingsDialog(section) {
   // ---- Notifications ----
   // Asks the desktop program (it shows a Yes/No box), then checks again.
   function askDesktopNotify() {
+    // Spot 0.3.1 and older cannot ask: they would never answer.
+    const v = String((window.__spotUpdate && window.__spotUpdate.current) || '0').split('.').map(Number);
+    if ((v[0] || 0) * 1e6 + (v[1] || 0) * 1e3 + (v[2] || 0) < 3002) {
+      toast('Update Spot on this PC to turn on notifications for this server.', true);
+      return Promise.resolve('denied');
+    }
     return new Promise((done) => {
       const timer = setTimeout(() => finish(false), 120000);
       const onAnswer = (e) => finish(!!(e && e.detail && e.detail.ok));

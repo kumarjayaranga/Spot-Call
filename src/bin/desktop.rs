@@ -427,6 +427,9 @@ struct Shell {
     updater: updater::Updater,
     /// A native question is open (the window stays usable behind it).
     prompting: bool,
+    /// "No" to notifications: that server's origin and when. It cannot ask
+    /// again for a while, so a page cannot keep the question on screen.
+    notify_declined: Option<(String, Instant)>,
     /// Joined servers shown in this run: page origin -> what was typed to
     /// join (invite code or address). An update's restart returns there.
     joined: HashMap<String, String>,
@@ -732,6 +735,16 @@ impl Shell {
         if !current.starts_with("http://127.0.0.1:") || self.prompting {
             return;
         }
+        let recent_no = self
+            .notify_declined
+            .as_ref()
+            .is_some_and(|(o, at)| o == origin_of(&current) && at.elapsed() < ASK_GAP);
+        if recent_no {
+            if let Some((webview, _)) = &self.win {
+                let _ = webview.evaluate_script("window.dispatchEvent(new CustomEvent('spot-notify',{detail:{ok:false}}))");
+            }
+            return;
+        }
         self.prompting = true;
         let yes = confirm(
             self.owner(),
@@ -739,6 +752,9 @@ impl Shell {
             while the Spot window is not in front. You can turn them off again in Settings.",
         );
         self.prompting = false;
+        if !yes {
+            self.notify_declined = Some((origin_of(&current).to_string(), Instant::now()));
+        }
         // The page may have changed while the question was open.
         let still = origin_of(&self.shared.lock().unwrap().current) == origin_of(&current);
         if let (true, Some((webview, _))) = (still, &self.win) {
@@ -1819,6 +1835,7 @@ fn main() {
         wake_port,
         updater,
         prompting: false,
+        notify_declined: None,
         joined: HashMap::new(),
         page_later: HashMap::new(),
         page_check: None,
