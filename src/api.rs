@@ -482,7 +482,7 @@ impl Drop for Partial {
 
 /// Uploaded files are public to anyone who has the link (the id is a
 /// 128-bit random value), so images can be shown with a plain <img>.
-async fn file(State(app): S, AxPath((id, _name)): AxPath<(String, String)>) -> Response {
+async fn file(State(app): S, AxPath((id, _name)): AxPath<(String, String)>, headers: HeaderMap) -> Response {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -490,24 +490,76 @@ async fn file(State(app): S, AxPath((id, _name)): AxPath<(String, String)>) -> R
         Ok(Some(m)) => m,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Ok(f) = tokio::fs::File::open(app.cfg.data_dir.join("uploads").join(&id)).await else {
+    let Ok(mut f) = tokio::fs::File::open(app.cfg.data_dir.join("uploads").join(&id)).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Only plain image formats are shown in the page. Everything else is
     // downloaded, so an uploaded HTML or SVG file can never run as a page.
-    let inline = matches!(meta.mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+    // Common video formats play in the page too; nosniff and the sandbox
+    // policy below keep them from ever being read as a page.
+    let inline = matches!(
+        meta.mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "video/mp4" | "video/webm" | "video/ogg" | "audio/mpeg" | "audio/ogg" | "audio/wav" | "audio/webm"
+    );
+    // One byte range ("bytes=a-b", "bytes=a-" or "bytes=-n"), so video players can seek.
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| byte_range(v, meta.size));
+    if headers.contains_key(header::RANGE) && range.is_none() && meta.size > 0 {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{}", meta.size))
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     let disposition = format!(
         "{}; filename*=UTF-8''{}",
         if inline { "inline" } else { "attachment" },
         util::pct(&meta.name)
     );
-    Response::builder()
+    let (status, len) = match range {
+        Some((a, b)) => {
+            use tokio::io::AsyncSeekExt;
+            if f.seek(std::io::SeekFrom::Start(a)).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            (StatusCode::PARTIAL_CONTENT, b - a + 1)
+        }
+        None => (StatusCode::OK, meta.size),
+    };
+    use tokio::io::AsyncReadExt;
+    let mut res = Response::builder()
+        .status(status)
+        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, meta.mime)
-        .header(header::CONTENT_LENGTH, meta.size)
+        .header(header::CONTENT_LENGTH, len)
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox")
         .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
-        .body(Body::from_stream(tokio_util::io::ReaderStream::new(f)))
+        ;
+    if let Some((a, b)) = range {
+        res = res.header(header::CONTENT_RANGE, format!("bytes {a}-{b}/{}", meta.size));
+    }
+    res.body(Body::from_stream(tokio_util::io::ReaderStream::new(f.take(len))))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Parses a single HTTP byte range against a file of `size` bytes.
+fn byte_range(v: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = v.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || size == 0 {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = match (a.trim(), b.trim()) {
+        ("", n) => {
+            let n: u64 = n.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            (size.saturating_sub(n), size - 1)
+        }
+        (a, "") => (a.parse().ok()?, size - 1),
+        (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.min(size - 1)),
+    };
+    (a <= b && a < size).then_some((a, b))
 }

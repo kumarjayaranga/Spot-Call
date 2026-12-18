@@ -14,7 +14,7 @@
   const build = () => {
     // Make room for the bar. Pages read --titlebar to place floating things.
     const page = new CSSStyleSheet();
-    const reserve = (px) => page.replaceSync(`html { box-sizing: border-box !important; height: 100% !important; padding-top: ${px}px !important; --titlebar: ${px}px; }`);
+    const reserve = (px) => page.replaceSync(`html:root { box-sizing: border-box !important; height: 100% !important; padding-top: ${px}px !important; --titlebar: ${px}px !important; }`);
     reserve(H);
     document.adoptedStyleSheets = [...document.adoptedStyleSheets, page];
 

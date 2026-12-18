@@ -41,6 +41,7 @@ const ICONS = {
   edit: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z',
   trash: 'M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5',
   x: 'M18 6 6 18M6 6l12 12',
+  play: 'M8 5.5v13l11-6.5z',
   users: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8',
   menu: 'M3 6h18M3 12h18M3 18h18',
   leave: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
@@ -602,7 +603,7 @@ function mark(name, title, cls) {
 function voiceMarks(v) {
   const out = [];
   if (v.smuted) out.push(mark('ban', 'Muted by an admin', 'warn'));
-  else if (v.deaf) out.push(mark('headOff', 'Sound off', 'bad'));
+  else if (v.deaf) out.push(mark('micOff', 'Muted', 'bad'), mark('headOff', 'Sound off', 'bad'));
   else if (v.muted) out.push(mark('micOff', 'Muted', 'bad'));
   if (v.user !== S.me && heardOf(v.user).mute) out.push(mark('volumeX', 'Muted for you', 'dim'));
   return out;
@@ -793,20 +794,45 @@ function filesEl(files) {
       const img = h('img', { src: url, alt: f.name, loading: 'lazy' });
       const stick = nearBottom();
       img.addEventListener('load', () => { if (stick) scrollBottom(); });
-      const link = h('a', { class: 'img', href: url, onclick: (e) => { e.preventDefault(); lightbox(f); } }, img);
+      const link = h('a', { class: 'img', href: url, title: 'Open ' + f.name, onclick: (e) => { e.preventDefault(); lightbox(f); } }, img);
       // A file named .png that is not really a picture shows as a plain download.
       img.addEventListener('error', () => link.replaceWith(fileChip(f)));
+      return link;
+    }
+    if (isVideo(f)) {
+      // First frame as a preview; it plays in the viewer.
+      const v = h('video', { src: url + '#t=0.1', preload: 'metadata', muted: true, playsInline: true });
+      const link = h('a', { class: 'img vid', href: url, title: 'Play ' + f.name, onclick: (e) => { e.preventDefault(); lightbox(f); } },
+        v, h('span', { class: 'vid-play' }, icon('play', 26)));
+      v.addEventListener('error', () => link.replaceWith(fileChip(f)));
       return link;
     }
     return fileChip(f);
   }));
 }
+const isVideo = (f) => /^video\/(mp4|webm|ogg)$/.test(f.mime);
+// Full-window viewer for a picture or video: fits the window at any size,
+// closes with Escape, the close button or a click outside the picture.
 function lightbox(f) {
-  dialog('', (body) => {
-    body.className = 'lightbox';
-    body.append(h('img', { src: fileUrl(f), alt: f.name }),
-      h('a', { class: 'btn small', href: fileUrl(f), download: f.name, onclick: () => downloadNote(f) }, icon('download', 15), 'Download ' + f.name));
-  }, { wide: true });
+  const old = document.querySelector('.viewer');
+  if (old) old.remove();
+  const url = fileUrl(f);
+  const close = () => { if (media.pause) media.pause(); veil.remove(); document.removeEventListener('keydown', onKey, true); if (back && back.focus) back.focus(); };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  const back = document.activeElement;
+  const media = isVideo(f)
+    ? h('video', { src: url, controls: true, autoplay: true, playsInline: true })
+    : h('img', { src: url, alt: f.name });
+  const stage = h('div', { class: 'viewer-stage', onclick: (e) => { if (e.target === stage) close(); } }, media);
+  const veil = h('div', { class: 'viewer', role: 'dialog', 'aria-modal': 'true', 'aria-label': f.name },
+    h('header', { class: 'viewer-bar' },
+      h('b', { title: f.name }, f.name), h('small', null, sizeLabel(f.size)), h('span', { class: 'grow' }),
+      h('a', { class: 'btn small', href: url, download: f.name, onclick: () => downloadNote(f) }, icon('download', 15), 'Download'),
+      h('button', { class: 'ibtn', type: 'button', title: 'Close', 'aria-label': 'Close', onclick: close }, icon('x'))),
+    stage);
+  $('#layer').append(veil);
+  document.addEventListener('keydown', onKey, true);
+  veil.querySelector('.viewer-bar button').focus();
 }
 
 const isHead = (m, prev) => !prev || prev.author !== m.author || !!m.reply || m.ts - prev.ts > 5 * 60000 || dayKey(prev.ts) !== dayKey(m.ts);
