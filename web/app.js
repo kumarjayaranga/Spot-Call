@@ -896,8 +896,8 @@ function renderMessages(keepScroll) {
     const c = channel(S.cur);
     kids.push(h('div', { class: 'intro' }, h('div', { class: 'big' }, icon('hash', 22)),
       h('h3', null, 'Welcome to #' + (c ? c.name : '')), h('p', null, 'This is the very beginning of this channel.')));
-    if (S.invite) kids.push(h('div', { class: 'invite-row' }, h('span', null, 'Friends on any network join with this server’s invite code.'),
-      h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(S.invite, 'Invite code') }, 'Copy invite code')));
+    if (S.invite) kids.push(h('div', { class: 'invite-row' }, h('span', null, 'Send friends the invite link. It installs Spot for them if they don’t have it, then joins.'),
+      h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(invitePage(S.invite), 'Invite link') }, 'Copy invite link')));
   }
   let prev = null;
   for (const m of cache.list) { kids.push(...messageNodes(m, prev)); prev = m; }
@@ -1268,6 +1268,9 @@ function pickSuggest(i) {
 }
 
 // ---- dialogs: server, channels, members, settings -------------------------------
+// The invite link: a page that opens Spot, or offers to download it first.
+// The code goes after "#", so it is never sent to the web server.
+const invitePage = (code) => 'https://kumarjayaranga.github.io/Spot-Call/join/#' + code;
 function inviteLink() {
   const loopback = /^(localhost|127\.|\[::1\])/.test(location.hostname);
   const base = loopback && S.lanIp ? 'http://' + S.lanIp + ':' + S.port : location.origin;
@@ -1280,10 +1283,13 @@ function serverDialog() {
     {
       body.append(h('h4', null, 'Invite people'));
       if (S.invite) {
+        const invLink = h('input', { class: 'copy', readOnly: true, value: invitePage(S.invite) });
         const code = h('input', { class: 'copy', readOnly: true, value: S.invite });
         body.append(
-          h('p', null, 'Send this invite code to a friend on any network. They install Spot, paste the code into Join, create an account and they are in. The code never changes; anyone who has it can join.'),
-          h('div', { class: 'row' }, code, h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(code.value, 'Invite code') }, 'Copy')));
+          h('p', null, 'Send this link to a friend on any network. If they have Spot, it opens and joins. If not, the page downloads Spot, and Spot joins by itself after installing. The link never changes; anyone who has it can join.'),
+          h('div', { class: 'row' }, invLink, h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(invLink.value, 'Invite link') }, 'Copy')),
+          h('p', null, 'Or the invite code alone, to paste into Join:'),
+          h('div', { class: 'row' }, code, h('button', { class: 'btn small', type: 'button', onclick: () => copyText(code.value, 'Invite code') }, 'Copy')));
       }
       const link = h('input', { class: 'copy', readOnly: true, value: inviteLink() });
       body.append(

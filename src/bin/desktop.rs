@@ -12,6 +12,8 @@
 //! Options:  --data <folder>   where server data and settings live
 //!           --host            start hosting straight away
 //!           --join <address>  open that server straight away
+//!           spot://join/<code>  an invite link (Windows starts Spot with
+//!                             it after a click on a spot:// link)
 //!           --install         install without showing the window
 //!           --migrate-from <folder>  (used by Install) copy that data
 //!                             folder into a new install's data folder
@@ -95,6 +97,8 @@ enum Ev {
     AskDownload { url: String, name: String, page: String },
     /// The updater's state changed.
     Update,
+    /// An invite link was opened while Spot was already running.
+    JoinLink(String),
 }
 
 struct Joined {
@@ -124,15 +128,23 @@ struct Settings {
     /// Download updates without asking, and install them when Spot next
     /// starts or is quit.
     auto_update: bool,
+    /// The joined server that was open last (invite code or address). Spot
+    /// opens it again when it starts, so friends do not paste the code
+    /// every time. Cleared by going back to the start screen.
+    reopen: Option<String>,
 }
 
 impl Settings {
     fn load(path: &Path) -> Self {
-        let mut s: Settings = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let raw: Option<serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        // Settings from Spot 0.3 and older have no "reopen": the newest
+        // server in Recent was the last one joined.
+        let old = raw.as_ref().is_some_and(|v| v.get("reopen").is_none());
+        let mut s: Settings = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         s.rename_old_codes();
+        if old && !s.autohost {
+            s.reopen = s.recent.first().map(|r| r.addr.clone());
+        }
         s
     }
     /// Invite codes saved before the rename start with "ma-". The same
@@ -220,6 +232,10 @@ struct Download {
     asked_open: bool,
 }
 
+/// Asked before an invite link joins a server Spot does not know yet.
+const LINK_QUESTION: &str = "Join this Spot server?\n\nYou opened an invite link. Spot will open the server it leads to \
+    (and leave the server you have open now).\n\nOnly join if you trust the person who sent the link.";
+
 /// At most this many files are saved at the same time.
 const MAX_DOWNLOADS: usize = 8;
 /// After "No", a joined server cannot ask about a download for this long.
@@ -289,6 +305,21 @@ fn confirm(owner: isize, text: &str) -> bool {
     // the owner is this program's own window, or 0 for none.
     unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), 0x4 | 0x30 | 0x100) == 6 }
 }
+
+/// A native message with only an OK button.
+#[cfg(windows)]
+fn confirm_ok(owner: isize, text: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide(TITLE));
+    // MB_OK | MB_ICONINFORMATION.
+    unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), 0x40) };
+}
+#[cfg(not(windows))]
+fn confirm_ok(_owner: isize, _text: &str) {}
 
 #[cfg(not(windows))]
 fn confirm(_owner: isize, _text: &str) -> bool {
@@ -370,6 +401,86 @@ fn safe_to_open(path: &Path) -> bool {
     path.is_file() && DATA.contains(&ext.as_str())
 }
 
+/// Makes spot:// links (invite links) open this program. Only the installed
+/// copy registers itself, and test installs (MA_INSTALL_DIR) never do.
+fn register_link_type() {
+    #[cfg(windows)]
+    {
+        if !is_installed() || std::env::var_os("MA_INSTALL_DIR").is_some() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegSetKeyValueW(key: isize, sub: *const u16, name: *const u16, kind: u32, data: *const u8, len: u32) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let set = |sub: &str, name: Option<&str>, value: &str| {
+            let (sub, value) = (wide(sub), wide(value));
+            let name = name.map(wide);
+            let name_ptr = name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+            // REG_SZ, the length in bytes with the closing zero.
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, sub.as_ptr(), name_ptr, 1, value.as_ptr().cast(), (value.len() * 2) as u32) };
+        };
+        let exe = exe.display().to_string();
+        let root = r"Software\Classes\spot";
+        set(root, None, "URL:Spot invite link");
+        set(root, Some("URL Protocol"), "");
+        set(&format!(r"{root}\DefaultIcon"), None, &format!("\"{exe}\",0"));
+        set(&format!(r"{root}\shell\open\command"), None, &format!("\"{exe}\" --link \"%1\""));
+        // Updates do not run Install: keep the uninstaller current (it also
+        // removes this link type).
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            let script = UNINSTALL_CMD.replace("\r\n", "\n").replace('\n', "\r\n");
+            if std::fs::read_to_string(dir.join("Uninstall.cmd")).ok().as_deref() != Some(script.as_str()) {
+                let _ = std::fs::write(dir.join("Uninstall.cmd"), script);
+            }
+        }
+    }
+}
+
+/// The text on the clipboard, if any (at most 8,000 characters).
+fn clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenClipboard(owner: isize) -> i32;
+            fn CloseClipboard() -> i32;
+            fn GetClipboardData(format: u32) -> isize;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalLock(mem: isize) -> *const u16;
+            fn GlobalUnlock(mem: isize) -> i32;
+            fn GlobalSize(mem: isize) -> usize;
+        }
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let mut out = None;
+            let mem = GetClipboardData(CF_UNICODETEXT);
+            if mem != 0 {
+                let p = GlobalLock(mem);
+                if !p.is_null() {
+                    let max = (GlobalSize(mem) / 2).min(8000);
+                    let units = std::slice::from_raw_parts(p, max);
+                    let end = units.iter().position(|&u| u == 0).unwrap_or(max);
+                    out = Some(String::from_utf16_lossy(&units[..end]));
+                    GlobalUnlock(mem);
+                }
+            }
+            CloseClipboard();
+            out
+        }
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// Saves "notifications allowed" for one origin in the web view's profile.
 #[cfg(windows)]
 fn set_notifications_allowed(webview: &WebView, origin: &str) {
@@ -427,6 +538,10 @@ struct Shell {
     updater: updater::Updater,
     /// A native question is open (the window stays usable behind it).
     prompting: bool,
+    /// Started for an invite link while hosting is on: host once joined.
+    host_after_join: bool,
+    /// Host without showing the own server's page (the joined one stays).
+    host_quiet: bool,
     /// "No" to notifications: that server's origin and when. It cannot ask
     /// again for a while, so a page cannot keep the question on screen.
     notify_declined: Option<(String, Instant)>,
@@ -716,6 +831,11 @@ impl Shell {
     }
 
     /// Send the launcher page what it should display.
+    /// The invite code is one of the servers in Recent.
+    fn knows(&self, code: &str) -> bool {
+        self.settings.recent.iter().any(|r| invite_in(&r.addr).as_deref() == Some(code))
+    }
+
     /// The window handle that native questions belong to.
     fn owner(&self) -> isize {
         #[cfg(windows)]
@@ -793,6 +913,15 @@ impl Shell {
         self.busy = None;
         self.error = Some(message);
         self.push_state();
+    }
+
+    /// Starts the own server in the background, keeping the page shown.
+    fn start_host_quietly(&mut self) {
+        if self.host.is_some() {
+            return;
+        }
+        self.host_quiet = true;
+        self.start_host();
     }
 
     fn start_host(&mut self) {
@@ -1169,6 +1298,9 @@ impl Shell {
         if body == "home" {
             self.busy = None;
             self.error = None;
+            if self.settings.reopen.take().is_some() {
+                self.save_settings();
+            }
             return self.navigate(HOME);
         }
         // Everything else is only accepted from the built-in start screen,
@@ -1216,6 +1348,14 @@ fn parse_addr(input: &str) -> Result<Target, String> {
     let s = input.trim();
     if let Some(id) = internet::parse_code(s) {
         return Ok(Target::Invite(id));
+    }
+    // An invite link: https://…/join/#spot-… or spot://join/spot-…
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("spot://") || (lower.starts_with("https://") && lower.contains("/join")) {
+        return invite_in(s)
+            .and_then(|c| internet::parse_code(&c))
+            .map(Target::Invite)
+            .ok_or_else(|| "That invite link is not complete. Copy the whole link.".to_string());
     }
     let lower = s.to_ascii_lowercase();
     // Only a cut-off code; "spot-laptop" is a fine computer name.
@@ -1524,16 +1664,42 @@ fn answers(port: u16) -> bool {
 
 /// If Spot is already running with this data folder (for example
 /// in the tray), ask that copy to show its window instead of starting twice.
-fn wake_existing(data: &Path) -> bool {
+/// With an invite code, that copy joins the server (Spot 0.3 and older only
+/// show their window).
+fn wake_existing(data: &Path, join: Option<&str>) -> bool {
     let Some(port) = wake_port(data) else { return false };
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else { return false };
-    let _ = c.set_read_timeout(Some(Duration::from_millis(800)));
-    if c.write_all(b"ma-show\n").is_err() {
-        return false;
+    let ask = |msg: &str| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else { return false };
+        let _ = c.set_read_timeout(Some(Duration::from_millis(800)));
+        if c.write_all(format!("{msg}\n").as_bytes()).is_err() {
+            return false;
+        }
+        let mut line = String::new();
+        BufReader::new(c).read_line(&mut line).is_ok() && line.trim() == "ma-ok"
+    };
+    join.is_some_and(|code| ask(&format!("ma-join {code}"))) || ask("ma-show")
+}
+
+/// Finds a whole invite code ("spot-" and 64 hex digits, or the older
+/// "ma-") in a code, an invite link or any text, in lower case.
+fn invite_in(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    for prefix in ["spot-", "ma-"] {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(prefix).map(|i| from + i) {
+            let start = i + prefix.len();
+            let hex = b[start..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            // Not part of a longer word, and exactly 64 digits.
+            let clean_start = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+            if hex == 64 && clean_start {
+                return Some(format!("spot-{}", &lower[start..start + 64]));
+            }
+            from = start;
+        }
     }
-    let mut line = String::new();
-    BufReader::new(c).read_line(&mut line).is_ok() && line.trim() == "ma-ok"
+    None
 }
 
 /// Returns the port, which Install also uses to tell when this copy has quit.
@@ -1546,9 +1712,16 @@ fn listen_for_wake(data: &Path, proxy: EventLoopProxy<Ev>) -> Option<u16> {
             let _ = conn.set_read_timeout(Some(Duration::from_millis(800)));
             let mut line = String::new();
             let mut reader = BufReader::new(conn);
-            if reader.read_line(&mut line).is_ok() && line.trim() == "ma-show" {
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let line = line.trim();
+            if line == "ma-show" {
                 let _ = reader.get_mut().write_all(b"ma-ok\n");
                 let _ = proxy.send_event(Ev::Show);
+            } else if let Some(code) = line.strip_prefix("ma-join ").and_then(invite_in) {
+                let _ = reader.get_mut().write_all(b"ma-ok\n");
+                let _ = proxy.send_event(Ev::JoinLink(code));
             }
         }
     });
@@ -1705,7 +1878,18 @@ fn main() {
     let mut migrate_from: Option<PathBuf> = None;
     let mut wait_port: Option<u16> = None;
     let (mut apply, mut no_start, mut after_update) = (false, false, false);
-    let mut args = std::env::args().skip(1);
+    // Started for an invite link (Windows runs "Spot.exe --link <link>").
+    // Only the code is taken from it: no other option counts then, so a
+    // crafted link cannot add any.
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let link_start = all.iter().any(|a| a == "--link" || a.to_ascii_lowercase().starts_with("spot://"));
+    let mut args = if link_start {
+        join_now = all.iter().find_map(|a| a.to_ascii_lowercase().starts_with("spot://").then(|| invite_in(a)).flatten());
+        Vec::new().into_iter()
+    } else {
+        all.into_iter()
+    };
+    let link_join = join_now.is_some();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--data" => data_arg = args.next().map(PathBuf::from),
@@ -1738,9 +1922,24 @@ fn main() {
         migrate(from, &data_arg.clone().unwrap_or_else(default_data_dir));
     }
     let data = data_dir(data_arg);
-    if wake_existing(&data) {
+    if wake_existing(&data, join_now.as_deref()) {
         return;
     }
+    // The installed Spot's first start: the invite link page copied its
+    // code before Spot was downloaded (see docs/join). Asked about once per
+    // data folder, and only by the installed copy, after "Install" (the
+    // downloaded file does not ask, and does not mark it as asked).
+    let marker = data.join("invite-checked");
+    let mut clipboard_invite = None;
+    if is_installed() && migrate_from.is_some() && !after_update && !marker.exists() {
+        let fresh = Settings::load(&data.join("desktop.json"));
+        if join_now.is_none() && !host_now && fresh.recent.is_empty() && !fresh.autohost {
+            clipboard_invite = clipboard_text().as_deref().and_then(invite_in);
+        }
+    }
+    // Every other start of a data folder that exists counts as checked.
+    let _ = std::fs::write(&marker, "");
+    register_link_type();
 
     let mut settings = Settings::load(&data.join("desktop.json"));
     // An update downloaded by an earlier run. With automatic updates on it
@@ -1835,6 +2034,8 @@ fn main() {
         wake_port,
         updater,
         prompting: false,
+        host_after_join: false,
+        host_quiet: false,
         notify_declined: None,
         joined: HashMap::new(),
         page_later: HashMap::new(),
@@ -1862,10 +2063,29 @@ fn main() {
                 shell.tray = tray.build().ok();
 
                 shell.show(target);
+                if let Some(code) = clipboard_invite.take() {
+                    let owner = shell.owner();
+                    if confirm(owner, "Join the server from your invite link?\n\nYou opened a Spot invite link before installing Spot. Spot can join that server now.") {
+                        join_now = Some(code);
+                    }
+                } else if link_join {
+                    // An invite link: a web page can open one too, so ask.
+                    if !join_now.as_deref().is_some_and(|c| shell.knows(c)) && !confirm(shell.owner(), LINK_QUESTION) {
+                        join_now = None;
+                    }
+                }
+                let host_too = host_now || shell.settings.autohost;
                 if let Some(addr) = join_now.take() {
+                    // Your own server starts once the join is done.
+                    if host_too {
+                        shell.host_after_join = true;
+                    }
                     shell.start_join(&addr);
-                } else if host_now || shell.settings.autohost {
+                } else if host_too {
                     shell.start_host();
+                } else if let Some(addr) = shell.settings.reopen.clone() {
+                    // The server that was open when Spot was last used.
+                    shell.start_join(&addr);
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
@@ -1876,6 +2096,16 @@ fn main() {
             }
             Event::UserEvent(ev) => match ev {
                 Ev::Show => shell.show(target),
+                Ev::JoinLink(code) => {
+                    shell.show(target);
+                    if shell.busy.is_some() {
+                        confirm_ok(shell.owner(), "Spot is busy right now. Open the invite link again in a moment.");
+                    } else if shell.knows(&code) || confirm(shell.owner(), LINK_QUESTION) {
+                        // Via the start screen, so "Joining…" and any error show there.
+                        shell.navigate(HOME);
+                        shell.start_join(&code);
+                    }
+                }
                 Ev::Menu(id) => match id.as_str() {
                     "open" => shell.show(target),
                     "quit" => {
@@ -1907,19 +2137,28 @@ fn main() {
                     }
                     shell.online = if app.internet.is_some() { None } else { Some(false) };
                     shell.host = Some(app);
-                    shell.navigate(&url);
+                    if !std::mem::take(&mut shell.host_quiet) {
+                        shell.navigate(&url);
+                    }
                 }
-                Ev::Hosted(Err(e)) => shell.fail(e),
+                Ev::Hosted(Err(e)) => {
+                    shell.host_quiet = false;
+                    shell.fail(e);
+                }
                 Ev::Online(ok) => {
                     shell.online = Some(ok);
                     shell.push_state();
                 }
                 Ev::Joined(Ok(j)) => {
                     shell.busy = None;
+                    if std::mem::take(&mut shell.host_after_join) {
+                        shell.start_host_quietly();
+                    }
                     shell.joined.insert(origin_of(&j.url).to_string(), j.addr.clone());
                     shell.settings.recent.retain(|r| r.addr != j.addr);
-                    shell.settings.recent.insert(0, Recent { addr: j.addr, name: j.name });
+                    shell.settings.recent.insert(0, Recent { addr: j.addr.clone(), name: j.name });
                     shell.settings.recent.truncate(8);
+                    shell.settings.reopen = Some(j.addr.clone());
                     shell.save_settings();
                     shell.navigate(&j.url);
                 }
@@ -1959,4 +2198,30 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invite_in;
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn finds_codes_in_links_and_text() {
+        let code = format!("spot-{HEX}");
+        assert_eq!(invite_in(&code), Some(code.clone()));
+        assert_eq!(invite_in(&format!("spot://join/{code}")), Some(code.clone()));
+        assert_eq!(invite_in(&format!("spot://join/{code}/")), Some(code.clone()));
+        assert_eq!(invite_in(&format!("https://kumarjayaranga.github.io/Spot-Call/join/#{code}")), Some(code.clone()));
+        assert_eq!(invite_in(&format!("Join me: SPOT-{} !", HEX.to_uppercase())), Some(code.clone()));
+        assert_eq!(invite_in(&format!("ma-{HEX}")), Some(code.clone()));
+    }
+
+    #[test]
+    fn rejects_partial_or_glued_codes() {
+        assert_eq!(invite_in(&format!("spot-{}", &HEX[..63])), None);
+        assert_eq!(invite_in(&format!("spot-{HEX}0")), None);
+        assert_eq!(invite_in(&format!("myspot-{HEX}")), None);
+        assert_eq!(invite_in("spot-laptop"), None);
+        assert_eq!(invite_in(""), None);
+    }
 }

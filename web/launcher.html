@@ -108,9 +108,9 @@
     <div id="hostOn" style="display:contents" hidden>
       <div class="live">Your server is running</div>
       <div id="inviteBox" style="display:contents">
-        <p>Send this invite code to your friends. It never changes.</p>
+        <p>Send your friends the invite link. It downloads Spot for them if they don’t have it, then joins. It never changes.</p>
         <div class="addr" id="invite"></div>
-        <div class="row"><button class="btn" id="copyBtn" type="button">Copy invite code</button><span class="fine" id="netState" style="color:var(--muted)"></span></div>
+        <div class="row"><button class="btn primary" id="copyBtn" type="button">Copy invite link</button><button class="btn" id="copyCodeBtn" type="button">Copy code</button><span class="fine" id="netState" style="color:var(--muted)"></span></div>
       </div>
       <p class="fine">On the same Wi-Fi, this address also works: <b id="hostAddr"></b></p>
       <button class="btn primary wide" id="openBtn">Open my server</button>
@@ -122,9 +122,9 @@
 
   <section>
     <h2>Join a server</h2>
-    <p>Paste the invite code the host sent you.</p>
+    <p>Paste the invite link or code the host sent you.</p>
     <form class="row" id="joinForm">
-      <input type="text" id="addr" placeholder="spot-… invite code, or an address" spellcheck="false" autocomplete="off" maxlength="200">
+      <input type="text" id="addr" placeholder="Invite link, spot-… code, or an address" spellcheck="false" autocomplete="off" maxlength="200">
       <button class="btn primary" id="joinBtn">Join</button>
     </form>
     <div class="recent" id="recent"></div>
@@ -226,16 +226,18 @@ $('hostBtn').onclick = () => post({ cmd: 'host' });
 $('openBtn').onclick = () => post({ cmd: 'open' });
 $('autohost').onchange = (e) => post({ cmd: 'autohost', on: e.target.checked });
 $('internet').onchange = (e) => post({ cmd: 'internet', on: e.target.checked });
-$('copyBtn').onclick = async () => {
-  const text = $('invite').textContent;
+async function copyOut(text, btn, label) {
   try { await navigator.clipboard.writeText(text); }
   catch {
-    const r = document.createRange(); r.selectNodeContents($('invite'));
-    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); document.execCommand('copy'); sel.removeAllRanges();
+    const t = document.createElement('textarea'); t.value = text; t.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(t); t.select(); document.execCommand('copy'); t.remove();
   }
-  $('copyBtn').textContent = 'Copied';
-  setTimeout(() => { $('copyBtn').textContent = 'Copy invite code'; }, 1600);
-};
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = label; }, 1600);
+}
+// The code goes after "#", so it is never sent to the web server.
+$('copyBtn').onclick = () => copyOut('https://kumarjayaranga.github.io/Spot-Call/join/#' + $('invite').textContent, $('copyBtn'), 'Copy invite link');
+$('copyCodeBtn').onclick = () => copyOut($('invite').textContent, $('copyCodeBtn'), 'Copy code');
 $('joinForm').onsubmit = (e) => {
   e.preventDefault();
   const addr = $('addr').value.trim();

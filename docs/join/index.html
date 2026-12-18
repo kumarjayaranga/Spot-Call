@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Join a Spot server</title>
+<link rel="icon" href="icon.png">
+<meta name="description" content="You're invited to a Spot server. Spot is free, open-source chat with voice, video and screen sharing, hosted on a friend's PC.">
+<style>
+  :root { color-scheme: dark; --bg: #0b0b0d; --card: #16161a; --line: rgb(255 255 255 / .09); --text: #f2f2f5; --muted: #a0a0aa; --accent: #5865f2; --ok: #30d158; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(1200px 600px at 50% -10%, #1b1c2e 0%, var(--bg) 60%); color: var(--text);
+    font: 15px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif; }
+  main { width: min(460px, 100%); padding: 30px 28px 26px; border-radius: 20px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line), 0 40px 90px -30px #000; text-align: center; }
+  .logo { width: 72px; height: 72px; border-radius: 18px; }
+  .word { display: block; height: 34px; margin: 10px auto 0; }
+  h1 { margin: 18px 0 6px; font-size: 22px; letter-spacing: -.01em; }
+  p { margin: 0 0 10px; color: var(--muted); }
+  .btn { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; margin-top: 12px; padding: 12px 16px; border: 0; border-radius: 12px; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer;
+    color: var(--text); background: rgb(255 255 255 / .08); transition: filter .12s, background .12s; }
+  .btn:hover { background: rgb(255 255 255 / .13); }
+  .btn.primary { color: #fff; background: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.1); }
+  .btn svg { width: 18px; height: 18px; flex: none; }
+  .or { margin: 18px 0 2px; font-size: 13px; color: var(--muted); }
+  ol { margin: 16px 0 0; padding: 14px 16px 14px 34px; border-radius: 12px; background: rgb(255 255 255 / .04); text-align: left; color: var(--muted); font-size: 14px; }
+  ol li + li { margin-top: 6px; }
+  ol b { color: var(--text); font-weight: 600; }
+  .code { display: flex; gap: 8px; margin-top: 10px; }
+  .code input { flex: 1; min-width: 0; padding: 9px 10px; border: 0; border-radius: 10px; background: #0d0d10; color: var(--text); box-shadow: inset 0 0 0 1px var(--line); font: 12.5px "Cascadia Code", Consolas, monospace; }
+  .code .btn { width: auto; margin: 0; padding: 9px 14px; }
+  .fine { margin-top: 18px; font-size: 12.5px; color: #75757f; }
+  .fine a { color: var(--muted); }
+  .bad { color: #ff6b61; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <img class="logo" src="icon.png" alt="">
+  <img class="word" src="wordmark.png" alt="Spot">
+
+  <section id="invited" hidden>
+    <h1>You're invited to a Spot server</h1>
+    <p>Spot is free chat with voice, video and screen sharing, hosted on a friend's PC.</p>
+
+    <a class="btn primary" id="openBtn" href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+      I have Spot: join now
+    </a>
+    <div class="or">Don't have Spot yet?</div>
+    <a class="btn" id="getBtn" href="https://github.com/kumarjayaranga/Spot-Call/releases/latest/download/Spot.exe">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+      Download Spot for Windows
+    </a>
+
+    <ol id="steps" hidden>
+      <li>Open <b>Spot.exe</b> from your downloads. If Windows warns that it is not signed, choose <b>More info</b>, then <b>Run anyway</b>.</li>
+      <li>Click <b>Install</b>.</li>
+      <li>Spot asks <b>"Join the server from your invite link?"</b> Click <b>Yes</b>, then create your account.</li>
+    </ol>
+
+    <p class="or">Didn't join by itself? Paste this code into Join in Spot:</p>
+    <div class="code"><input id="code" readonly aria-label="Invite code"><button class="btn" id="copyBtn" type="button">Copy</button></div>
+    <p class="fine" id="notWin" hidden>Spot runs on Windows 10 and 11. Open this link on a Windows PC.</p>
+  </section>
+
+  <section id="broken" hidden>
+    <h1>This invite link is not complete</h1>
+    <p class="bad">Ask the person who sent it to copy the whole link again.</p>
+    <a class="btn" href="https://github.com/kumarjayaranga/Spot-Call">About Spot</a>
+  </section>
+
+  <p class="fine">Open source · <a href="https://github.com/kumarjayaranga/Spot-Call">github.com/kumarjayaranga/Spot-Call</a></p>
+</main>
+<script>
+// The invite code is after "#": browsers never send that part to the web
+// server, so the code stays between you and the person who sent the link.
+function show() {
+  document.getElementById('broken').hidden = true;
+  document.getElementById('invited').hidden = true;
+  let raw = location.hash.slice(1);
+  try { raw = decodeURIComponent(raw); } catch { /* a broken % sequence: use it as it is */ }
+  raw = raw.trim().toLowerCase();
+  const m = raw.match(/(?:^|[^a-z0-9])((?:spot|ma)-[0-9a-f]{64})(?![0-9a-f])/) || raw.match(/^((?:spot|ma)-[0-9a-f]{64})$/);
+  if (!m) { document.getElementById('broken').hidden = false; return; }
+  const code = m[1].replace(/^ma-/, 'spot-');
+  const appLink = 'spot://join/' + code;
+  document.getElementById('invited').hidden = false;
+  document.getElementById('code').value = code;
+  document.getElementById('openBtn').href = appLink;
+  if (!/Windows/i.test(navigator.userAgent)) document.getElementById('notWin').hidden = false;
+
+  shown = code;
+}
+let shown = '';
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* below */ }
+  const t = document.createElement('textarea'); t.value = text; t.style.cssText = 'position:fixed;opacity:0';
+  document.body.append(t); t.select();
+  let ok = false; try { ok = document.execCommand('copy'); } catch { /* nothing more */ }
+  t.remove(); return ok;
+}
+  // Downloading: the code goes on the clipboard, and Spot offers to join it
+  // the first time it starts.
+  document.getElementById('getBtn').addEventListener('click', () => {
+    if (shown) copy(shown);
+    document.getElementById('steps').hidden = false;
+  });
+  const copyBtn = document.getElementById('copyBtn');
+  copyBtn.addEventListener('click', async () => {
+    copyBtn.textContent = (await copy(shown)) ? 'Copied' : 'Select and copy';
+    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
+  });
+show();
+addEventListener('hashchange', show);
+</script>
+</body>
+</html>

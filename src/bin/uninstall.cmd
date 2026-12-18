@@ -44,5 +44,7 @@ powershell -NoProfile -Command "$d = $env:DIR; Get-Process -ErrorAction Silently
 exit /b 0
 
 :shortcuts
+rem Invite links (spot://) stop opening Spot. Test runs (MA_SHORTCUT_DIR) leave it alone.
+if not defined MA_SHORTCUT_DIR reg delete "HKCU\Software\Classes\spot" /f >nul 2>&1
 powershell -NoProfile -Command "$d = if ($env:MA_SHORTCUT_DIR) { @($env:MA_SHORTCUT_DIR) } else { @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) }; foreach ($x in $d) { foreach ($n in @('Spot.lnk', 'Mawa Ahenawada.lnk', 'MA Servers.lnk')) { Remove-Item -LiteralPath (Join-Path $x $n) -ErrorAction SilentlyContinue } }"
 exit /b 0

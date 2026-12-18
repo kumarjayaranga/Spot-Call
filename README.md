@@ -72,17 +72,23 @@ folder once you are happy. Invite codes now start with `spot-`; old
 3. Create the first account. The first account is the owner, and it can
    only be created on the host PC itself, so nobody else can take the
    server before you.
-4. Click **Copy invite code** and send the code to your friends.
+4. Click **Copy invite link** and send the link to your friends.
 
-The invite code never changes, so friends only need it once. Closing the
+The link opens a page that joins Spot straight away, or downloads Spot
+first for friends who do not have it. After they click **Install**, Spot
+asks them once whether to join that server (the page puts the invite on
+the clipboard). The invite code is the part after `#`, which browsers
+never send to the web server. It never changes, so friends only need it
+once. Closing the
 window keeps the server running in the system tray; use the tray icon to
 open it again or to quit.
 
 ## Join a server
 
-1. Install Spot.
-2. Paste the invite code into **Join a server** and click **Join**.
-3. Create an account. Anyone who has the invite code can create one.
+Open the invite link and follow the page. Or, with Spot already installed:
+
+1. Paste the invite link or code into **Join a server** and click **Join**.
+2. Create an account. Anyone who has the invite code can create one.
 
 Servers you joined stay in the **Recent** list.
 
