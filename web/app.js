@@ -93,7 +93,7 @@ const savedPrefs = LS.get('prefs', {}) || {};
 const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
   voiceQ: 'standard', nc: 'standard', enhance: true, ec: true, agc: true,
-  cam: '', camRes: '720', camFps: 30, hearSelf: true,
+  cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
   screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
@@ -1602,7 +1602,9 @@ function settingsDialog(section) {
       card('Quality',
         pickRow('Resolution', 'How sharp your picture is.', 'camRes', Object.entries(CAM_RES).map(([k, v]) => [k, v.label]), applyCamQuality),
         pickRow('Frame rate', 'How smooth your picture moves.', 'camFps', CAM_FPS.map((f) => [f, f + ' FPS']), applyCamQuality, true),
-        note('Your video is sent to each person in the call separately, so higher quality needs a faster upload. A camera that cannot reach the chosen setting sends its best.')));
+        note('Your video is sent to each person in the call separately, so higher quality needs a faster upload. A camera that cannot reach the chosen setting sends its best.')),
+      card('Call stats',
+        switchRow('Show call stats', 'Shows on each tile in a call: picture size, frames per second, data rate, lag, packet loss, jitter, and whether the connection is direct or through a relay.', 'stats', statsLoop)));
   }
 
   // ---- Screen share ----
@@ -2659,7 +2661,8 @@ function tile(k, uid, f) {
     video.muted = true; // sound plays through the audio elements
     const av = h('div', { class: 'tile-av' });
     const label = h('div', { class: 'tile-label' });
-    el.append(video, av, label);
+    const stats = h('div', { class: 'tile-stats', hidden: true, 'aria-hidden': 'true' });
+    el.append(video, av, label, stats);
     if (screen) {
       el.append(h('button', { class: 'ibtn fs', type: 'button', title: 'Full screen', 'aria-label': 'Full screen',
         onclick: (e) => { e.stopPropagation(); fullscreen(el); } }, icon('fullscreen', 16)));
@@ -2669,7 +2672,7 @@ function tile(k, uid, f) {
         onclick: (e) => { e.stopPropagation(); openPop(uid, more); } }, icon('more', 16));
       el.append(more);
     }
-    t = { el, video, av, label, key: '' };
+    t = { el, video, av, label, stats, key: '' };
     V.tiles.set(k, t);
   }
   const p = V.peers.get(uid);
@@ -2730,6 +2733,115 @@ function renderStage() {
   if (had && had !== document.activeElement && had.isConnected && had.classList.contains('tile')) had.focus({ preventScroll: true });
   $('#stageHint').hidden = list.length > 1;
   fitGrid();
+  statsLoop();
+}
+
+// ---- call stats -----------------------------------------------------------------
+// With "Show call stats" on, each tile shows what really goes over the
+// network, once a second: picture size and frames per second, data rate,
+// lag (round trip), packet loss, jitter, and whether the connection is
+// direct or goes through a relay. Read from the browser's WebRTC stats.
+// Slots: 0 microphone, 1 camera, 2 screen video, 3 screen sound.
+const ST = { timer: null, prev: new Map(), busy: false };
+function statsLoop() {
+  const on = !!prefs.stats && !!V.channel;
+  if (on && !ST.timer) { ST.timer = setInterval(statsTick, 1000); statsTick(); }
+  if (!on && ST.timer) {
+    clearInterval(ST.timer); ST.timer = null; ST.prev.clear();
+    for (const t of V.tiles.values()) { t.stats.hidden = true; t.stats.replaceChildren(); }
+  }
+}
+// Per second, from a counter that only grows.
+function perSec(key, value, ts) {
+  const old = ST.prev.get(key);
+  ST.prev.set(key, { value, ts });
+  if (!old || ts <= old.ts || value < old.value) return null;
+  return (value - old.value) / ((ts - old.ts) / 1000);
+}
+async function peerStats(uid, p) {
+  const slotOf = new Map();
+  p.pc.getTransceivers().forEach((tr, i) => { if (tr.mid != null) slotOf.set(String(tr.mid), i); });
+  const r = await p.pc.getStats();
+  const out = { in: {}, out: {}, rtt: null, relay: null, remoteLoss: {} };
+  let pairId = null;
+  r.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId; });
+  r.forEach((s) => {
+    const slot = slotOf.get(String(s.mid));
+    if (s.type === 'inbound-rtp' && slot != null) {
+      out.in[slot] = { w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond,
+        bps: perSec(uid + '|in' + slot + '|b', (s.bytesReceived || 0) * 8, s.timestamp),
+        lost: perSec(uid + '|in' + slot + '|l', s.packetsLost || 0, s.timestamp),
+        got: perSec(uid + '|in' + slot + '|r', s.packetsReceived || 0, s.timestamp),
+        jitter: s.jitter };
+    } else if (s.type === 'outbound-rtp' && slot != null) {
+      out.out[slot] = { w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond,
+        bps: perSec(uid + '|out' + slot + '|b', (s.bytesSent || 0) * 8, s.timestamp) };
+    } else if (s.type === 'remote-inbound-rtp') {
+      const sl = [...r.values()].find((o) => o.id === s.localId);
+      const k = sl ? slotOf.get(String(sl.mid)) : null;
+      if (k != null) out.remoteLoss[k] = { loss: s.fractionLost, jitter: s.jitter };
+    } else if (s.type === 'candidate-pair' && (s.id === pairId || (!pairId && s.nominated && s.state === 'succeeded'))) {
+      if (s.currentRoundTripTime != null) out.rtt = s.currentRoundTripTime;
+      const local = [...r.values()].find((o) => o.id === s.localCandidateId);
+      const remote = [...r.values()].find((o) => o.id === s.remoteCandidateId);
+      out.relay = !!((local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay'));
+    }
+  });
+  return out;
+}
+const grade = (v, good, okay) => (v == null ? '' : v <= good ? 'ok' : v <= okay ? 'warn' : 'bad');
+const mbps = (b) => (b == null ? '–' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' Mbps' : Math.round(b / 1e3) + ' kbps');
+function statsLines(v) {
+  const span = (text, cls) => h('span', { class: cls || '' }, text);
+  const lines = [];
+  if (v.w) lines.push([span(v.w + '×' + v.h), ' · ', span((v.fps != null ? Math.round(v.fps) : '–') + ' fps', grade(v.want ? v.want - (v.fps || 0) : null, 3, 12))]);
+  lines.push([span(mbps(v.bps)), ' · ', span(v.rtt != null ? Math.round(v.rtt * 1000) + ' ms' : '– ms', grade(v.rtt != null ? v.rtt * 1000 : null, 100, 250))]);
+  lines.push([span('loss ' + (v.loss != null ? v.loss.toFixed(1) + '%' : '–'), grade(v.loss, 1, 5)), ' · ',
+    span('jitter ' + (v.jitter != null ? Math.round(v.jitter * 1000) + ' ms' : '–'), grade(v.jitter != null ? v.jitter * 1000 : null, 30, 60)),
+    ' · ', span(v.relay == null ? '…' : v.relay ? 'relay' : 'direct', v.relay ? 'warn' : 'ok')]);
+  return lines.map((parts) => h('div', null, ...parts));
+}
+async function statsTick() {
+  if (!prefs.stats || !V.channel) return statsLoop();
+  if (ST.busy) return;
+  ST.busy = true;
+  try {
+    const all = new Map();
+    await Promise.all([...V.peers].map(async ([uid, p]) => { try { all.set(uid, await peerStats(uid, p)); } catch { /* closed meanwhile */ } }));
+    const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+    for (const [k, t] of V.tiles) {
+      const uid = Number(k.slice(1)), screen = k[0] === 's', mine = uid === S.me;
+      const vslot = screen ? 2 : 1, aslot = screen ? 3 : 0;
+      const showVideo = !t.video.hidden;
+      let v = null;
+      if (!mine) {
+        const s = all.get(uid);
+        if (s) {
+          const vin = showVideo ? s.in[vslot] : null, ain = s.in[aslot] || {};
+          const main = vin || ain;
+          const lossOf = (x) => (x && x.lost != null && x.got != null && x.lost + x.got > 0 ? (100 * x.lost) / (x.lost + x.got) : null);
+          v = { w: vin && vin.w, h: vin && vin.h, fps: vin && vin.fps,
+            bps: (vin ? vin.bps || 0 : 0) + (ain.bps || 0), rtt: s.rtt, loss: lossOf(main), jitter: main.jitter, relay: s.relay };
+        }
+      } else if (all.size) {
+        // Your own tile: what you send, added up over everyone in the call.
+        const outs = [...all.values()];
+        const vo = showVideo ? outs.map((s) => s.out[vslot]).filter(Boolean) : [];
+        const ao = outs.map((s) => s.out[aslot]).filter(Boolean);
+        const rl = outs.map((s) => s.remoteLoss[showVideo ? vslot : aslot]).filter(Boolean);
+        const best = vo.reduce((a, b) => ((b.fps || 0) > (a.fps || 0) ? b : a), vo[0] || null);
+        v = { w: best && best.w, h: best && best.h, fps: best && best.fps,
+          want: showVideo ? (screen ? prefs.screenFps : prefs.camFps) : null,
+          bps: [...vo, ...ao].reduce((a, b) => a + (b.bps || 0), 0),
+          rtt: avg(outs.map((s) => s.rtt).filter((x) => x != null)),
+          loss: avg(rl.map((x) => x.loss).filter((x) => x != null).map((x) => x * 100)),
+          jitter: avg(rl.map((x) => x.jitter).filter((x) => x != null)),
+          relay: outs.some((s) => s.relay === true) ? true : outs.every((s) => s.relay === false) ? false : null };
+      }
+      t.stats.hidden = !v;
+      if (v) t.stats.replaceChildren(...statsLines(v));
+    }
+  } finally { ST.busy = false; }
 }
 
 // Picks the column count that makes 16:9 tiles as large as possible.
