@@ -1,7 +1,7 @@
 //! Realtime side. One WebSocket per open client carries messages, presence,
 //! channel/member management and the signalling for peer-to-peer voice.
 
-use crate::store::{Message as ChatMessage, ReplyRef, Role, User};
+use crate::store::{Channel, Message as ChatMessage, ReplyRef, Role, User};
 use crate::{util, App, Conn, Voice};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -21,6 +21,25 @@ const MAX_MESSAGE_CHARS: usize = 4000;
 const PAGE: usize = 50;
 const MAX_VOICE_PEERS: usize = 12;
 const MAX_CHANNELS: usize = 100;
+/// Longest life of a temporary channel, and longest disappearing-message timer.
+const MAX_TTL_SECS: u64 = 30 * 24 * 3600;
+const MAX_MEMBERS: usize = 500;
+
+/// Private, temporary and disappearing settings, as the page sends them.
+/// A missing field is left as it is.
+#[derive(Deserialize, Default)]
+struct ChannelOpts {
+    #[serde(default)]
+    private: Option<bool>,
+    #[serde(default)]
+    members: Option<Vec<u64>>,
+    /// Seconds from now until the channel is deleted; 0 keeps it.
+    #[serde(default)]
+    ttl: Option<u64>,
+    /// Seconds after which messages disappear; 0 keeps them.
+    #[serde(default)]
+    vanish: Option<u64>,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -50,13 +69,20 @@ enum In {
     /// Throw away uploads that will not be sent after all (the person
     /// removed them from the message box).
     UploadDrop { files: Vec<String> },
-    ChannelCreate { name: String, kind: String },
+    ChannelCreate {
+        name: String,
+        kind: String,
+        #[serde(flatten)]
+        opts: ChannelOpts,
+    },
     ChannelUpdate {
         id: u64,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
         topic: Option<String>,
+        #[serde(flatten)]
+        opts: ChannelOpts,
     },
     ChannelDelete { id: u64 },
     SetRole { user: u64, role: String },
@@ -240,7 +266,7 @@ fn turn_for(app: &App, addr: SocketAddr, uid: u64) -> Option<Value> {
 
 fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
     let users: Vec<Value> = app.users.read().unwrap().values().map(App::public_user).collect();
-    let channels = app.channels.read().unwrap().clone();
+    let channels: Vec<_> = app.channels.read().unwrap().iter().filter(|c| App::can_see(me, c)).cloned().collect();
     let mut last = HashMap::new();
     for c in channels.iter().filter(|c| c.kind == "text") {
         last.insert(c.id.to_string(), app.store.last_id(c.id).unwrap_or(0));
@@ -253,7 +279,7 @@ fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
         "online": app.online().into_iter().collect::<Vec<_>>(),
         "channels": channels,
         "last": last,
-        "voice": app.voice_list(),
+        "voice": app.voice_list_for(me.id),
         "ice": app.cfg.ice,
         "turn": turn_for(app, addr, me.id),
         "max_upload_mb": app.cfg.max_upload_mb,
@@ -307,8 +333,99 @@ fn snippet(m: &ChatMessage) -> String {
     tidy(&m.content, 140)
 }
 
-fn channel_kind(app: &App, id: u64) -> Option<String> {
-    app.channels.read().unwrap().iter().find(|c| c.id == id).map(|c| c.kind.clone())
+/// The kind of channel `id`, when it exists and `me` may see it.
+fn channel_kind(app: &App, me: &User, id: u64) -> Option<String> {
+    app.channels.read().unwrap().iter().find(|c| c.id == id && App::can_see(me, c)).map(|c| c.kind.clone())
+}
+
+/// Text channels that are public and permanent. A server keeps at least
+/// one, so everyone always has somewhere to talk.
+fn open_text_channels(chans: &[Channel]) -> usize {
+    chans.iter().filter(|c| c.kind == "text" && !c.private && c.expires.is_none()).count()
+}
+
+/// Applies private/temporary/disappearing settings to `c`.
+fn apply_opts(app: &App, c: &mut Channel, o: ChannelOpts) -> Result<(), String> {
+    if let Some(p) = o.private {
+        c.private = p;
+    }
+    if let Some(m) = o.members {
+        let users = app.users.read().unwrap();
+        let mut m: Vec<u64> = m.into_iter().filter(|u| users.contains_key(u)).collect();
+        m.sort_unstable();
+        m.dedup();
+        if m.len() > MAX_MEMBERS {
+            return Err(format!("A private channel can have at most {MAX_MEMBERS} members."));
+        }
+        c.members = m;
+    }
+    if let Some(t) = o.ttl {
+        if t > MAX_TTL_SECS {
+            return Err("A temporary channel can last at most 30 days.".into());
+        }
+        c.expires = if t == 0 { None } else { Some(util::now_ms() + t.max(60) * 1000) };
+    }
+    if let Some(v) = o.vanish {
+        if v > MAX_TTL_SECS {
+            return Err("Messages can disappear after at most 30 days.".into());
+        }
+        if c.kind != "text" && v != 0 {
+            return Err("Only text channels have disappearing messages.".into());
+        }
+        let v = if v == 0 { 0 } else { v.max(30) };
+        // Switching it on: only messages from now on disappear.
+        if v != 0 && c.vanish == 0 {
+            c.vanish_from = app.store.last_id(c.id).map_err(db)? + 1;
+        }
+        c.vanish = v;
+    }
+    Ok(())
+}
+
+/// Deletes a channel and tells those who could see it.
+fn remove_channel(app: &App, id: u64) -> Result<(), String> {
+    let who = app.audiences().remove(&id).unwrap_or_default();
+    let files = app.store.delete_channel(id).map_err(db)?;
+    remove_uploads(app, &files);
+    app.channels.write().unwrap().retain(|c| c.id != id);
+    let kicked: Vec<u64> = {
+        let mut v = app.voice.lock().unwrap();
+        let gone: Vec<u64> = v.iter().filter(|(_, s)| s.channel == id).map(|(u, _)| *u).collect();
+        gone.iter().filter_map(|u| v.remove(u)).map(|s| s.conn).collect()
+    };
+    app.send_users(&who, &json!({ "t": "channel_delete", "id": id }));
+    if !kicked.is_empty() {
+        app.broadcast_voice();
+    }
+    Ok(())
+}
+
+/// Runs every few seconds: deletes temporary channels whose time is up
+/// and messages whose disappearing timer ran out.
+pub(crate) fn sweep_channels(app: &App) {
+    let now = util::now_ms();
+    let chans = app.channels.read().unwrap().clone();
+    for c in &chans {
+        if c.expires.is_some_and(|t| t <= now) {
+            if let Err(e) = remove_channel(app, c.id) {
+                eprintln!("Could not remove temporary channel: {e}");
+            }
+            continue;
+        }
+        if c.vanish == 0 || c.kind != "text" {
+            continue;
+        }
+        let before = now.saturating_sub(c.vanish * 1000);
+        match app.store.delete_messages_before(c.id, c.vanish_from, before) {
+            Ok((ids, files)) => {
+                remove_uploads(app, &files);
+                for id in ids {
+                    app.send_channel(c.id, &json!({ "t": "msg_delete", "channel": c.id, "id": id }));
+                }
+            }
+            Err(e) => eprintln!("Could not remove disappearing messages: {e}"),
+        }
+    }
 }
 
 fn remove_uploads(app: &App, ids: &[String]) {
@@ -347,7 +464,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             if content.chars().count() > MAX_MESSAGE_CHARS {
                 return Err(format!("Messages can be at most {MAX_MESSAGE_CHARS} characters."));
             }
-            if channel_kind(app, channel).as_deref() != Some("text") {
+            if channel_kind(app, me, channel).as_deref() != Some("text") {
                 return Err("That channel no longer exists.".into());
             }
             if files.len() > 10 {
@@ -380,9 +497,12 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             };
             // Sent files no longer count against the unsent-upload limit.
             app.uploads_done(&files);
-            app.send_all(&json!({ "t": "msg", "m": m, "nonce": nonce }));
+            app.send_channel(channel, &json!({ "t": "msg", "m": m, "nonce": nonce }));
         }
         In::Edit { channel, id, content } => {
+            if channel_kind(app, me, channel).is_none() {
+                return Err("That channel no longer exists.".into());
+            }
             let Some(mut m) = app.store.get_message(channel, id).map_err(db)? else {
                 return Err("That message no longer exists.".into());
             };
@@ -399,9 +519,12 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             m.content = content;
             m.edited = Some(util::now_ms());
             app.store.put_message(&m).map_err(db)?;
-            app.send_all(&json!({ "t": "msg_edit", "m": m }));
+            app.send_channel(channel, &json!({ "t": "msg_edit", "m": m }));
         }
         In::Delete { channel, id } => {
+            if channel_kind(app, me, channel).is_none() {
+                return Err("That channel no longer exists.".into());
+            }
             let Some(m) = app.store.get_message(channel, id).map_err(db)? else {
                 return Ok(());
             };
@@ -411,10 +534,10 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             app.store.delete_message(channel, id).map_err(db)?;
             let ids: Vec<String> = m.files.into_iter().map(|f| f.id).collect();
             remove_uploads(app, &ids);
-            app.send_all(&json!({ "t": "msg_delete", "channel": channel, "id": id }));
+            app.send_channel(channel, &json!({ "t": "msg_delete", "channel": channel, "id": id }));
         }
         In::History { channel, before, rid } => {
-            if channel_kind(app, channel).as_deref() != Some("text") {
+            if channel_kind(app, me, channel).as_deref() != Some("text") {
                 return Err("That channel no longer exists.".into());
             }
             let messages = app.store.history(channel, before, PAGE).map_err(db)?;
@@ -425,8 +548,8 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             );
         }
         In::Typing { channel } => {
-            if channel_kind(app, channel).as_deref() == Some("text") {
-                app.send_all(&json!({ "t": "typing", "channel": channel, "user": me.id }));
+            if channel_kind(app, me, channel).as_deref() == Some("text") {
+                app.send_channel(channel, &json!({ "t": "typing", "channel": channel, "user": me.id }));
             }
         }
         // Only the sender's own uploads that are not in a message. The
@@ -446,7 +569,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
         }
 
         // ---- channels -------------------------------------------------------
-        In::ChannelCreate { name, kind } => {
+        In::ChannelCreate { name, kind, opts } => {
             need(me, Role::Admin)?;
             let name = tidy(&name, 32);
             if name.is_empty() {
@@ -458,11 +581,16 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             if app.channels.read().unwrap().len() >= MAX_CHANNELS {
                 return Err(format!("A server can have at most {MAX_CHANNELS} channels."));
             }
-            let c = app.store.create_channel(&name, &kind).map_err(db)?;
+            let mut c = app.store.create_channel(&name, &kind).map_err(db)?;
+            if let Err(e) = apply_opts(app, &mut c, opts) {
+                let _ = app.store.delete_channel(c.id);
+                return Err(e);
+            }
+            app.store.put_channel(&c).map_err(db)?;
             app.channels.write().unwrap().push(c.clone());
-            app.send_all(&json!({ "t": "channel", "channel": c }));
+            app.send_channel(c.id, &json!({ "t": "channel", "channel": c }));
         }
-        In::ChannelUpdate { id, name, topic } => {
+        In::ChannelUpdate { id, name, topic, opts } => {
             need(me, Role::Admin)?;
             let Some(mut c) = app.channels.read().unwrap().iter().find(|c| c.id == id).cloned() else {
                 return Err("That channel no longer exists.".into());
@@ -477,36 +605,36 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             if let Some(t) = topic {
                 c.topic = tidy(&t, 200);
             }
-            app.store.put_channel(&c).map_err(db)?;
-            if let Some(slot) = app.channels.write().unwrap().iter_mut().find(|x| x.id == id) {
-                *slot = c.clone();
+            apply_opts(app, &mut c, opts)?;
+            let before = app.audiences();
+            {
+                let mut chans = app.channels.write().unwrap();
+                let mut next = chans.clone();
+                if let Some(slot) = next.iter_mut().find(|x| x.id == id) {
+                    *slot = c.clone();
+                }
+                if open_text_channels(&next) == 0 {
+                    return Err("Keep at least one text channel public and permanent.".into());
+                }
+                app.store.put_channel(&c).map_err(db)?;
+                *chans = next;
             }
-            app.send_all(&json!({ "t": "channel", "channel": c }));
+            app.send_channel(id, &json!({ "t": "channel", "channel": c }));
+            app.apply_access(&before);
         }
         In::ChannelDelete { id } => {
             need(me, Role::Admin)?;
             {
                 let ch = app.channels.read().unwrap();
-                let Some(c) = ch.iter().find(|c| c.id == id) else {
+                if !ch.iter().any(|c| c.id == id) {
                     return Ok(());
-                };
-                if c.kind == "text" && ch.iter().filter(|c| c.kind == "text").count() <= 1 {
-                    return Err("A server needs at least one text channel.".into());
+                }
+                let rest: Vec<Channel> = ch.iter().filter(|c| c.id != id).cloned().collect();
+                if open_text_channels(&rest) == 0 {
+                    return Err("A server needs at least one public, permanent text channel.".into());
                 }
             }
-            let files = app.store.delete_channel(id).map_err(db)?;
-            remove_uploads(app, &files);
-            app.channels.write().unwrap().retain(|c| c.id != id);
-            let had_voice = {
-                let mut v = app.voice.lock().unwrap();
-                let before = v.len();
-                v.retain(|_, s| s.channel != id);
-                v.len() != before
-            };
-            app.send_all(&json!({ "t": "channel_delete", "id": id }));
-            if had_voice {
-                app.broadcast_voice();
-            }
+            remove_channel(app, id)?;
         }
 
         // ---- members and server settings ------------------------------------
@@ -519,6 +647,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             };
             // Read, change and save under the write lock, so a concurrent
             // change (such as a new password) is not overwritten.
+            let before = app.audiences();
             let target = {
                 let mut users = app.users.write().unwrap();
                 let Some(cur) = users.get_mut(&user) else {
@@ -534,6 +663,8 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 next
             };
             app.send_all(&json!({ "t": "user", "user": App::public_user(&target) }));
+            // Admins see every private channel; members only their own.
+            app.apply_access(&before);
             // A server mute does not follow someone into the staff: the
             // admin who set it could no longer take it off (equal role).
             if target.role == Role::Admin && app.smuted.lock().unwrap().remove(&target.id) {
@@ -578,7 +709,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
         // Audio travels directly between the people in a voice channel
         // (WebRTC). The server only introduces them to each other.
         In::VoiceJoin { channel } => {
-            if channel_kind(app, channel).as_deref() != Some("voice") {
+            if channel_kind(app, me, channel).as_deref() != Some("voice") {
                 return Err("That voice channel no longer exists.".into());
             }
             let (peers, replaced) = {

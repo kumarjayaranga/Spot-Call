@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use store::{Channel, Res, Store, User};
+use store::{Channel, Res, Role, Store, User};
 use tokio::sync::mpsc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -144,21 +144,113 @@ impl App {
         self.deliver(v, |id, _| id == conn);
     }
 
-    pub fn voice_list(&self) -> Value {
+    /// Whether `u` may see channel `c`: everyone sees a public channel; a
+    /// private one only its members and staff.
+    pub fn can_see(u: &User, c: &Channel) -> bool {
+        !c.private || u.role.rank() >= Role::Admin.rank() || c.members.contains(&u.id)
+    }
+
+    /// Who may see each private channel (public ones are not listed).
+    fn private_audiences(&self) -> HashMap<u64, HashSet<u64>> {
+        let private: Vec<Channel> = self.channels.read().unwrap().iter().filter(|c| c.private).cloned().collect();
+        if private.is_empty() {
+            return HashMap::new();
+        }
+        let users = self.users.read().unwrap();
+        private
+            .into_iter()
+            .map(|c| {
+                let who = users.values().filter(|u| !u.banned && Self::can_see(u, &c)).map(|u| u.id).collect();
+                (c.id, who)
+            })
+            .collect()
+    }
+
+    /// Who may see each channel, public ones included.
+    pub fn audiences(&self) -> HashMap<u64, HashSet<u64>> {
+        let chans = self.channels.read().unwrap().clone();
+        let users = self.users.read().unwrap();
+        chans
+            .iter()
+            .map(|c| (c.id, users.values().filter(|u| !u.banned && Self::can_see(u, c)).map(|u| u.id).collect()))
+            .collect()
+    }
+
+    /// Sends to every connection of the given users.
+    pub fn send_users(&self, who: &HashSet<u64>, v: &Value) {
+        self.deliver(v, |_, c| who.contains(&c.user));
+    }
+
+    /// Brings everyone up to date after a change of who may see which
+    /// channel (`before` from `audiences`): those who lost a channel get
+    /// it removed and leave its voice; those who gained one get it.
+    pub fn apply_access(&self, before: &HashMap<u64, HashSet<u64>>) {
+        let after = self.audiences();
+        let chans = self.channels.read().unwrap().clone();
+        let mut kicked = Vec::new();
+        for c in &chans {
+            let (Some(old), Some(new)) = (before.get(&c.id), after.get(&c.id)) else { continue };
+            let lost: HashSet<u64> = old.difference(new).copied().collect();
+            let gained: HashSet<u64> = new.difference(old).copied().collect();
+            if !lost.is_empty() {
+                self.send_users(&lost, &json!({ "t": "channel_delete", "id": c.id }));
+                let mut v = self.voice.lock().unwrap();
+                for u in &lost {
+                    if v.get(u).is_some_and(|s| s.channel == c.id) {
+                        kicked.extend(v.remove(u).map(|s| s.conn));
+                    }
+                }
+            }
+            if !gained.is_empty() {
+                let last = self.store.last_id(c.id).unwrap_or(0);
+                self.send_users(&gained, &json!({ "t": "channel", "channel": c, "last": last }));
+            }
+        }
+        for conn in &kicked {
+            self.send_conn(*conn, &json!({ "t": "voice_kicked" }));
+        }
+        // Their voice list changes too (a private call now shown or hidden).
+        self.broadcast_voice();
+    }
+
+    /// Sends to everyone who may see channel `ch`.
+    pub fn send_channel(&self, ch: u64, v: &Value) {
+        let exists = self.channels.read().unwrap().iter().any(|c| c.id == ch);
+        if !exists {
+            return;
+        }
+        match self.private_audiences().remove(&ch) {
+            None => self.send_all(v),
+            Some(who) => self.deliver(v, |_, c| who.contains(&c.user)),
+        }
+    }
+
+    fn voice_entries(&self) -> Vec<(u64, Value)> {
         let v = self.voice.lock().unwrap();
         let smuted = self.smuted.lock().unwrap();
-        Value::Array(
-            v.iter()
-                .map(|(u, s)| {
-                    json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf, "video": s.video, "screen": s.screen, "smuted": smuted.contains(u) })
-                })
-                .collect(),
-        )
+        v.iter()
+            .map(|(u, s)| {
+                (s.channel, json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf, "video": s.video, "screen": s.screen, "smuted": smuted.contains(u) }))
+            })
+            .collect()
+    }
+
+    /// Who is in which voice channel, as `uid` may see it.
+    pub fn voice_list_for(&self, uid: u64) -> Value {
+        let hidden = self.private_audiences();
+        let list = self.voice_entries().into_iter().filter(|(ch, _)| hidden.get(ch).is_none_or(|w| w.contains(&uid))).map(|(_, v)| v);
+        Value::Array(list.collect())
     }
 
     pub fn broadcast_voice(&self) {
-        let list = self.voice_list();
-        self.send_all(&json!({ "t": "voice", "list": list }));
+        let entries = self.voice_entries();
+        let hidden = self.private_audiences();
+        let mut conns = self.conns.lock().unwrap();
+        conns.retain(|_, c| {
+            let list: Vec<&Value> = entries.iter().filter(|(ch, _)| hidden.get(ch).is_none_or(|w| w.contains(&c.user))).map(|(_, v)| v).collect();
+            let text: Arc<str> = json!({ "t": "voice", "list": list }).to_string().into();
+            c.tx.try_send(text).is_ok()
+        });
     }
 
     /// Disconnect every connection of a user (used when banning).
@@ -389,6 +481,18 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
                 .lock()
                 .unwrap()
                 .retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(60));
+        }
+    });
+
+    // Temporary channels and disappearing messages.
+    let weak = Arc::downgrade(&app);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(app) = weak.upgrade() else { break };
+            let _ = tokio::task::spawn_blocking(move || ws::sweep_channels(&app)).await;
         }
     });
 

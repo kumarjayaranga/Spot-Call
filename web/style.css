@@ -485,3 +485,15 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
   .set-text { flex-basis: 180px; }
   .set-row select { max-width: 100%; }
 }
+
+/* ---- private, temporary and disappearing channels ---- */
+.ch-mark { display: inline-flex; color: var(--muted); opacity: .75; flex: none; }
+.ch .label + .ch-mark { margin-left: -2px; }
+.msg .vanish { display: inline-flex; color: var(--muted); opacity: .7; vertical-align: -1px; margin-left: 4px; }
+.ch-who { display: grid; gap: 4px; max-height: 220px; overflow: auto; padding: 4px 0 8px 2px; }
+.ch-who[hidden] { display: none; }
+.ch-who small { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.ch-person { display: flex; align-items: center; gap: 10px; padding: 4px 6px; border-radius: 6px; color: var(--text); font-size: 13.5px; font-weight: 400; cursor: pointer; }
+.ch-person:hover { background: rgba(255,255,255,.04); }
+.ch-person .av { width: 24px; height: 24px; font-size: 10px; }
+.ch-person input[type=checkbox] { appearance: auto; -webkit-appearance: checkbox; width: 16px; height: 16px; flex: none; margin: 0; padding: 0; box-shadow: none; accent-color: var(--accent, #5865f2); cursor: pointer; }

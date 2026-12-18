@@ -59,6 +59,26 @@ pub struct Channel {
     #[serde(default)]
     pub topic: String,
     pub pos: u64,
+    /// Only `members` (and staff) see the channel.
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<u64>,
+    /// A temporary channel is deleted at this time (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<u64>,
+    /// Disappearing messages: deleted this many seconds after they were
+    /// sent. 0 keeps them.
+    #[serde(default)]
+    pub vanish: u64,
+    /// Only messages from this id on disappear: those sent before the
+    /// timer was switched on are kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vanish_from: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -263,6 +283,11 @@ impl Store {
             kind: kind.to_string(),
             topic: String::new(),
             pos: id,
+            private: false,
+            members: Vec::new(),
+            expires: None,
+            vanish: 0,
+            vanish_from: 0,
         };
         {
             let mut t = w.open_table(CHANNELS)?;
@@ -371,6 +396,52 @@ impl Store {
         }
         w.commit()?;
         Ok(())
+    }
+
+    /// Deletes the messages of `channel` with an id from `from` on that
+    /// were sent before `before` (ms). Returns their ids and attached files.
+    pub fn delete_messages_before(&self, channel: u64, from: u64, before: u64) -> Res<(Vec<u64>, Vec<String>)> {
+        // Mostly nothing is due: find out in a read transaction first.
+        let mut found = Vec::new();
+        {
+            let r = self.db.begin_read()?;
+            let t = r.open_table(MESSAGES)?;
+            for item in t.range((channel, from)..(channel + 1, 0u64))? {
+                let (k, v) = item?;
+                let Ok(m) = serde_json::from_slice::<Message>(v.value()) else { continue };
+                // Ids grow with time: stop at the first message still kept.
+                if m.ts >= before {
+                    break;
+                }
+                found.push(k.value().1);
+            }
+        }
+        if found.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let w = self.db.begin_write()?;
+        let mut ids = Vec::new();
+        let mut files = Vec::new();
+        {
+            let mut t = w.open_table(MESSAGES)?;
+            for id in found {
+                let Some(m) = t.get((channel, id))?.and_then(|v| serde_json::from_slice::<Message>(v.value()).ok()) else {
+                    continue;
+                };
+                if m.ts >= before {
+                    continue;
+                }
+                files.extend(m.files.into_iter().map(|f| f.id));
+                t.remove((channel, id))?;
+                ids.push(id);
+            }
+            let mut f = w.open_table(FILES)?;
+            for fid in &files {
+                f.remove(fid.as_str())?;
+            }
+        }
+        w.commit()?;
+        Ok((ids, files))
     }
 
     pub fn delete_message(&self, channel: u64, id: u64) -> Res<()> {

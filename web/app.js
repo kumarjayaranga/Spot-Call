@@ -28,6 +28,9 @@ function h(tag, props, ...kids) {
 
 const ICONS = {
   hash: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
+  lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4',
+  clock: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM12 6v6l4 2',
+  timer: 'M10 2h4M12 14l3-3M12 6a8 8 0 1 0 0 16 8 8 0 0 0 0-16z',
   volume: 'M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14',
   mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3',
   micOff: 'M2 2l20 20M9 9v3a3 3 0 0 0 5.1 2.1M15 9.3V5a3 3 0 0 0-5.7-1.3M19 10v2a7 7 0 0 1-.6 2.8M5 10v2a7 7 0 0 0 11 5.7M12 19v3',
@@ -558,7 +561,8 @@ const ON = {
     renderMembers(); renderMe(); renderChannels(); renderStage();
     if (S.cur) renderMessages(true);
   },
-  channel({ channel: c }) {
+  channel({ channel: c, last }) {
+    if (last != null && S.last[c.id] == null) S.last[c.id] = last;
     const i = S.channels.findIndex((x) => x.id === c.id);
     if (i >= 0) S.channels[i] = c; else S.channels.push(c);
     renderChannels();
@@ -677,6 +681,34 @@ function markRead(id) {
   LS.set('read.' + S.me, S.read);
 }
 
+// ---- private, temporary and disappearing ----
+const TTL_CHOICES = [[0, 'Never'], [3600, '1 hour'], [6 * 3600, '6 hours'], [86400, '1 day'], [7 * 86400, '7 days'], [30 * 86400, '30 days']];
+const VANISH_CHOICES = [[0, 'Off'], [300, '5 minutes'], [3600, '1 hour'], [86400, '1 day'], [7 * 86400, '7 days']];
+function spanText(sec) {
+  if (sec < 3600) return Math.max(1, Math.round(sec / 60)) + ' min';
+  if (sec < 86400) return Math.round(sec / 3600) + ' h';
+  return Math.round(sec / 86400) + ' d';
+}
+// "in 3 h" until a time in milliseconds.
+const until = (ms) => spanText(Math.max(60, (ms - Date.now()) / 1000));
+function vanishText(sec) {
+  const hit = VANISH_CHOICES.find(([v]) => v === sec);
+  return hit ? hit[1] : spanText(sec);
+}
+// Small marks after a channel's name: temporary, disappearing messages.
+function chanMarks(c) {
+  const marks = [];
+  if (c.expires) marks.push(h('span', { class: 'ch-mark', title: 'Temporary: deleted in ' + until(c.expires) }, icon('clock', 13)));
+  if (c.vanish) marks.push(h('span', { class: 'ch-mark', title: 'Messages disappear after ' + vanishText(c.vanish) }, icon('timer', 13)));
+  return marks;
+}
+// A message that will disappear, and when.
+function vanishesAt(m) {
+  const c = channel(m.channel);
+  if (!c || !c.vanish || m.id < (c.vanish_from || 0)) return 0;
+  return m.ts + c.vanish * 1000;
+}
+
 function renderChannels() {
   const nav = $('#channels');
   const kids = [];
@@ -693,7 +725,7 @@ function renderChannels() {
     const unread = !showing && isUnread(c.id);
     const count = S.mentions[c.id] || 0;
     kids.push(h('div', Object.assign({ class: 'ch' + (showing ? ' active' : '') + (unread ? ' unread' : ''), tabIndex: 0, role: 'button' }, activate(() => openChannel(c.id))),
-      icon('hash', 17), h('span', { class: 'label' }, c.name),
+      icon(c.private ? 'lock' : 'hash', 17), h('span', { class: 'label' }, c.name), chanMarks(c),
       count ? h('span', { class: 'count' }, count) : unread && h('i', { class: 'dot' }),
       editBtn(c)));
   }
@@ -702,7 +734,7 @@ function renderChannels() {
     const inside = S.voice.filter((v) => v.channel === c.id).sort(byUser);
     const here = V.channel === c.id;
     kids.push(h('div', Object.assign({ class: 'ch' + (here ? ' live' : '') + (here && V.stage ? ' active' : ''), tabIndex: 0, role: 'button', title: here ? 'Open call' : 'Join voice' }, activate(() => (here ? showStage(true) : voiceJoin(c.id)))),
-      icon('volume', 17), h('span', { class: 'label' }, c.name), editBtn(c)));
+      icon('volume', 17), h('span', { class: 'label' }, c.name), chanMarks(c), editBtn(c)));
     if (inside.length) {
       kids.push(h('div', { class: 'vusers' }, inside.map((v) => {
         // Anyone but yourself opens the volume popover.
@@ -922,7 +954,8 @@ function messageEl(m, head) {
     body.append(h('header', null,
       h('b', { class: 'name', style: `--h:${hue(m.author)}`, onclick: () => memberDialog(m.author) }, u ? u.name : 'Unknown'),
       u && u.role !== 'member' && h('span', { class: 'badge' }, u.role),
-      h('time', { title: new Date(m.ts).toLocaleString() }, hhmm(m.ts))));
+      h('time', { title: new Date(m.ts).toLocaleString() }, hhmm(m.ts)),
+      vanishesAt(m) > 0 && h('span', { class: 'vanish', title: 'Disappears ' + new Date(vanishesAt(m)).toLocaleString() }, icon('timer', 12))));
   }
   if (m.content) {
     const t = h('div', { class: 'text' }, rich(m.content));
@@ -952,8 +985,9 @@ function renderMessages(keepScroll) {
   if (cache.more) kids.push(h('div', { class: 'empty' }, 'Scroll up for older messages'));
   else {
     const c = channel(S.cur);
-    kids.push(h('div', { class: 'intro' }, h('div', { class: 'big' }, icon('hash', 22)),
-      h('h3', null, 'Welcome to #' + (c ? c.name : '')), h('p', null, 'This is the very beginning of this channel.')));
+    kids.push(h('div', { class: 'intro' }, h('div', { class: 'big' }, icon(c && c.private ? 'lock' : 'hash', 22)),
+      h('h3', null, 'Welcome to ' + (c && c.private ? '' : '#') + (c ? c.name : '')),
+      h('p', null, c && c.private ? 'This is the very beginning of this private channel. Only its members and the staff can see it.' : 'This is the very beginning of this channel.')));
     if (S.invite) kids.push(h('div', { class: 'invite-row' }, h('span', null, 'Send friends the invite link. It installs Spot for them if they don’t have it, then joins.'),
       h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(invitePage(S.invite), 'Invite link') }, 'Copy invite link')));
   }
@@ -979,9 +1013,13 @@ function jumpTo(id) {
 
 function renderHead() {
   const c = channel(S.cur);
-  $('#chMark').replaceChildren(icon('hash', 20));
+  $('#chMark').replaceChildren(icon(c && c.private ? 'lock' : 'hash', 20));
   $('#chName').textContent = c ? c.name : 'No channel';
-  $('#chTopic').textContent = c ? c.topic : '';
+  const notes = [];
+  if (c && c.private) notes.push('Private');
+  if (c && c.expires) notes.push('Deleted in ' + until(c.expires));
+  if (c && c.vanish) notes.push('Messages disappear after ' + vanishText(c.vanish));
+  $('#chTopic').textContent = c ? [notes.join(' · '), c.topic].filter(Boolean).join(' — ') : '';
   $('#input').placeholder = c ? 'Message #' + c.name : 'Message';
   $('#composer').hidden = !c;
 }
@@ -1374,15 +1412,41 @@ function channelDialog(c, kind) {
   dialog(c ? 'Edit channel' : 'New ' + kind + ' channel', (body, close) => {
     const name = h('input', { value: c ? c.name : '', maxLength: 32, placeholder: kind === 'voice' ? 'Hangout' : 'announcements' });
     const topic = h('input', { value: c ? c.topic : '', maxLength: 200, placeholder: 'What is this channel for?' });
+    // Private: who is in it. Admins and the owner always are.
+    const priv = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: !!(c && c.private), onchange: () => { who.hidden = !priv.checked; } });
+    const picked = new Set(c ? c.members || [] : [S.me]);
+    const people = [...S.users.values()].filter((u) => !u.banned && rank(u) < 2).sort((a, b) => a.name.localeCompare(b.name));
+    const who = h('div', { class: 'ch-who', hidden: !priv.checked },
+      h('small', null, 'Admins and the owner can always see private channels. Pick the members who can too:'),
+      people.length ? people.map((u) => {
+        const box = h('input', { type: 'checkbox', checked: picked.has(u.id), onchange: () => { if (box.checked) picked.add(u.id); else picked.delete(u.id); } });
+        return h('label', { class: 'ch-person' }, box, avatar(u), h('span', null, u.name));
+      }) : h('small', null, 'No members yet: only staff will see it.'));
+    // Temporary: deleted after a while. Editing keeps the current time unless changed.
+    const ttl = h('select', null,
+      c && c.expires ? h('option', { value: '' }, 'Keep (deleted in ' + until(c.expires) + ')') : null,
+      TTL_CHOICES.map(([v, t]) => h('option', { value: v, selected: !(c && c.expires) && v === 0 }, v ? 'After ' + t : t)));
+    const vanish = h('select', null, VANISH_CHOICES.map(([v, t]) => h('option', { value: v, selected: (c ? c.vanish || 0 : 0) === v }, t)));
     const save = () => {
       if (!name.value.trim()) return name.focus();
-      if (c) send({ t: 'channel_update', id: c.id, name: name.value, topic: topic.value });
-      else send({ t: 'channel_create', name: name.value, kind });
+      const opts = { private: priv.checked, members: [...picked] };
+      if (ttl.value !== '') opts.ttl = Number(ttl.value);
+      if (kind === 'text') opts.vanish = Number(vanish.value);
+      if (c) send(Object.assign({ t: 'channel_update', id: c.id, name: name.value, topic: topic.value }, opts));
+      else send(Object.assign({ t: 'channel_create', name: name.value, kind }, opts));
       close();
     };
     name.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
     body.append(h('label', null, 'Name', name));
     if (c && kind === 'text') body.append(h('label', null, 'Topic', topic));
+    body.append(
+      h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Private channel'), h('small', null, 'Only the people you pick can see it.')), priv),
+      who,
+      h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Delete channel automatically'), h('small', null, 'For a temporary channel. Its messages go with it.')), ttl));
+    if (kind === 'text') {
+      body.append(h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Disappearing messages'),
+        h('small', null, c && !c.vanish ? 'Applies to messages sent from now on.' : 'Messages are deleted for everyone after this time.')), vanish));
+    }
     body.append(h('div', { class: 'end' },
       c && h('button', { class: 'btn danger', type: 'button', onclick: () => { close(); confirmBox('Delete ' + c.name, kind === 'text' ? 'The channel and every message in it will be deleted for everyone. This cannot be undone.' : 'This voice channel will be removed.', 'Delete channel', () => send({ t: 'channel_delete', id: c.id })); } }, 'Delete'),
       h('span', { class: 'grow' }),
