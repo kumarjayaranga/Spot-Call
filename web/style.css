@@ -510,3 +510,7 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
 .q-note.warn { color: var(--warn, #f0b232); }
 .q-note[hidden] { display: none; }
 .qpop { overflow: auto; }
+
+/* screen share sound section in the volume popover */
+.pop-sec { display: flex; align-items: center; gap: 7px; margin: 4px 0 8px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; color: var(--muted); }
+#onlyVideo[aria-pressed="true"] { color: #111; background: #f2f2f4; }

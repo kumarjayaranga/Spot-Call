@@ -97,7 +97,7 @@ const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
   voiceQ: 'standard', nc: 'standard', enhance: true, ec: true, agc: true,
   cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
-  screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true,
+  screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true, onlyVideo: false,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
 (() => {
@@ -185,16 +185,17 @@ function screenNeedsRestart() {
   return fps > cap.fps || bigger;
 }
 const SHARE_AGAIN = 'Stop sharing and share again to use the higher setting.';
-// Volume (0 to 300) and "muted for me" for each person, kept on this device.
+// Volume (0 to 300) and "muted for me" for each person, kept on this
+// device: their voice (vol, mute) and their screen share's sound (svol, smute).
 const heard = LS.get('heard', {}) || {};
+const vol300 = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(300, v)) : 100);
 function heardOf(uid) {
   const x = heard[uid] || {};
-  const vol = Number.isFinite(x.vol) ? Math.max(0, Math.min(300, x.vol)) : 100;
-  return { vol, mute: !!x.mute };
+  return { vol: vol300(x.vol), mute: !!x.mute, svol: vol300(x.svol), smute: !!x.smute };
 }
 function setHeard(uid, patch) {
   const next = Object.assign(heardOf(uid), patch);
-  if (next.vol === 100 && !next.mute) delete heard[uid]; else heard[uid] = next;
+  if (next.vol === 100 && !next.mute && next.svol === 100 && !next.smute) delete heard[uid]; else heard[uid] = next;
   LS.set('heard', heard);
 }
 
@@ -2030,27 +2031,35 @@ function openPop(uid, anchor) {
   const u = S.users.get(uid);
   if (again || !u || uid === S.me) return;
   const mine = heardOf(uid);
-  const num = h('output', null, mine.vol + '%');
-  const reset = h('button', { class: 'link', type: 'button', hidden: mine.vol === 100, onclick: () => { slider.value = 100; slider.oninput(); } }, 'Reset');
-  const slider = h('input', { type: 'range', class: 'vol', min: 0, max: 300, step: 5, value: mine.vol, 'aria-label': 'Volume of ' + u.name });
-  slider.oninput = () => {
-    const vol = Number(slider.value);
-    setHeard(uid, { vol });
-    num.textContent = vol + '%';
-    reset.hidden = vol === 100;
-    slider.style.setProperty('--p', (vol / 3) + '%');
-    applyHearing();
+  // A volume slider (0 to 300%) with its number and Reset, for key 'vol' or 'svol'.
+  const volume = (label, key, aria) => {
+    const num = h('output', null, mine[key] + '%');
+    const reset = h('button', { class: 'link', type: 'button', hidden: mine[key] === 100, onclick: () => { slider.value = 100; slider.oninput(); } }, 'Reset');
+    const slider = h('input', { type: 'range', class: 'vol', min: 0, max: 300, step: 5, value: mine[key], 'aria-label': aria });
+    slider.oninput = () => {
+      const v = Number(slider.value);
+      setHeard(uid, { [key]: v });
+      num.textContent = v + '%';
+      reset.hidden = v === 100;
+      slider.style.setProperty('--p', (v / 3) + '%');
+      applyHearing();
+    };
+    slider.style.setProperty('--p', (mine[key] / 3) + '%');
+    return [h('div', { class: 'pop-vol' }, h('span', null, label), reset, num), slider];
   };
-  slider.style.setProperty('--p', (mine.vol / 3) + '%');
   const forMe = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: mine.mute,
     onchange: () => { setHeard(uid, { mute: forMe.checked }); applyHearing(); renderChannels(); renderStage(); } });
+  const screenMute = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: mine.smute,
+    onchange: () => { setHeard(uid, { smute: screenMute.checked }); applyHearing(); } });
   const all = canServerMute(uid) ? h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: smuted(uid),
     onchange: () => serverMute(uid, all.checked) }) : null;
   const el = h('section', { class: 'glass pop', role: 'dialog', 'aria-label': 'Sound from ' + u.name },
     h('header', null, avatar(u), h('b', null, u.name)),
-    h('div', { class: 'pop-vol' }, h('span', null, 'Volume'), reset, num),
-    slider,
+    volume('Voice volume', 'vol', 'Voice volume of ' + u.name),
     h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Mute for me'), h('small', null, 'Only you stop hearing them.')), forMe),
+    h('div', { class: 'pop-sec' }, icon('screen', 14), 'Screen share sound'),
+    volume('Volume', 'svol', 'Screen share volume of ' + u.name),
+    h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Mute screen sound'), h('small', null, 'Only for you. Their voice stays on.')), screenMute),
     all && h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Mute for everyone'), h('small', null, 'Nobody hears them until an admin turns this off.')), all),
     all && h('div', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Disconnect'), h('small', null, 'Takes them out of the voice channel. They can join again.')),
       h('button', { class: 'btn danger', type: 'button', onclick: () => { closePop(); voiceKick(uid); } }, 'Disconnect')));
@@ -2078,7 +2087,8 @@ function openPop(uid, anchor) {
   document.addEventListener('mousedown', pop.away, true);
   document.addEventListener('keydown', pop.key, true);
   window.addEventListener('resize', closePop);
-  slider.focus();
+  const first = el.querySelector('input.vol');
+  if (first) first.focus();
 }
 
 // ---- microphone -------------------------------------------------------------
@@ -2405,7 +2415,7 @@ function hear(uid, p, key, stream) {
   const el = h('audio', { autoplay: true });
   $('#audio').append(el);
   el.srcObject = stream;
-  const ear = { el, src: null, gain: null };
+  const ear = { el, src: null, gain: null, key };
   const ctx = audioCtx();
   if (ctx && V.bus) {
     try {
@@ -2433,9 +2443,11 @@ function dropEar(uid, p, key) {
 }
 function applyEar(uid, ear) {
   const mine = heardOf(uid);
-  // Someone muted by an admin is silenced here too, whatever their program sends.
-  const silent = V.deaf || mine.mute || smuted(uid);
-  const vol = silent ? 0 : mine.vol / 100;
+  const screen = ear.key === 'sound';
+  // Someone muted by an admin is silenced here too, whatever their program
+  // sends. Their screen's sound has its own volume and mute.
+  const silent = V.deaf || smuted(uid) || (screen ? mine.smute : mine.mute);
+  const vol = silent ? 0 : (screen ? mine.svol : mine.vol) / 100;
   const web = !!ear.gain && ctxLive(V.ctx);
   if (ear.gain) ear.gain.gain.value = web ? vol : 0;
   ear.el.muted = web || silent;
@@ -2997,7 +3009,9 @@ function renderStage() {
   // Your own camera and screen use local state, so they show at once.
   const flags = (v) => (v.user === S.me ? Object.assign({}, v, { video: !!V.cam, screen: !!V.screen }) : v);
   const want = [];
-  for (const v of list) want.push(['u' + v.user, v.user, flags(v)]);
+  // "Only video": people with no camera on are left out; screens always show.
+  const only = !!prefs.onlyVideo;
+  for (const v of list) if (!only || flags(v).video) want.push(['u' + v.user, v.user, flags(v)]);
   for (const v of list) if (flags(v).screen) want.push(['s' + v.user, v.user, flags(v)]);
   const keys = new Set(want.map((w) => w[0]));
   for (const k of [...V.tiles.keys()]) if (!keys.has(k)) dropTile(k);
@@ -3019,7 +3033,17 @@ function renderStage() {
   }
   grid.hidden = !!V.focus && i === 0; // no empty strip under a lone large tile
   if (had && had !== document.activeElement && had.isConnected && had.classList.contains('tile')) had.focus({ preventScroll: true });
-  $('#stageHint').hidden = list.length > 1;
+  const hint = $('#stageHint');
+  const empty = only && want.length === 0;
+  hint.textContent = empty ? 'No one has a camera or screen share on.' : 'Waiting for others to join.';
+  hint.hidden = !(list.length <= 1 || empty);
+  const vb = $('#onlyVideo');
+  if (vb) {
+    const hidden = only ? list.filter((v) => !flags(v).video).length : 0;
+    vb.textContent = only ? 'Show everyone' + (hidden ? ' (' + hidden + ' hidden)' : '') : 'Hide no-video';
+    vb.title = only ? 'Show the people without a camera again' : 'Hide the people who have no camera on';
+    vb.setAttribute('aria-pressed', String(only));
+  }
   fitGrid();
   statsLoop();
 }
@@ -3250,6 +3274,7 @@ function wire() {
     CTRL.dockCam, CTRL.dockScreen, dockLeave);
   renderCallControls();
   $('#showChat').onclick = () => openChannel(S.cur);
+  $('#onlyVideo').onclick = () => { prefs.onlyVideo = !prefs.onlyVideo; applyPrefs(); renderStage(); };
   if (window.ResizeObserver) new ResizeObserver(() => fitGrid()).observe($('#stageTiles'));
   document.addEventListener('keydown', (e) => {
     // Escape leaves focus mode, unless a dialog is open (it closes that instead).
