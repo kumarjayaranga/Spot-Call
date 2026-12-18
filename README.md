@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/wordmark-light.png" alt="Spot" width="320"></p>
+<p align="center"><img src="assets/readme-banner.webp" alt="Spot" width="640"></p>
 
 # Spot
 
