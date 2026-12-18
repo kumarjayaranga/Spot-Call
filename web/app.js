@@ -95,12 +95,15 @@ const ipc = (msg) => { try { window.ipc.postMessage(msg); } catch { /* not in th
 const savedPrefs = LS.get('prefs', {}) || {};
 const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
-  voiceQ: 'standard', nc: 'standard', enhance: true, ec: true, agc: true,
+  voiceQ: 'standard', nc: 'strong', enhance: true, ec: true, agc: true,
   cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
   screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true, onlyVideo: false,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
 (() => {
+  // Before 0.5.3 Strong did not work and Standard was the default: move
+  // everyone who had not turned noise cancellation off to RNNoise once.
+  if ((savedPrefs.ncv || 0) < 2) { if (prefs.nc === 'standard') prefs.nc = 'strong'; prefs.ncv = 2; }
   if (savedPrefs.nc == null && typeof savedPrefs.ns === 'boolean') prefs.nc = savedPrefs.ns ? 'standard' : 'off';
   if (savedPrefs.camRes == null && savedPrefs.camQ != null) {
     const old = { 360: ['360', 15], 480: ['480', 30], 720: ['720', 30], 1080: ['1080', 30] }[savedPrefs.camQ];
@@ -1764,7 +1767,7 @@ function settingsDialog(section) {
         testBar, hearRow),
       card('Clear sound',
         pickRow('Noise cancellation', 'Standard removes steady noise such as a fan\'s hum. Strong uses RNNoise, an AI noise filter that also takes out keyboard clicks, traffic, music and voices in the background.', 'nc', NC_MODES,
-          (old) => micChanged((old === 'off') !== (prefs.nc === 'off'))),
+          (old) => micChanged(browserNs(old) !== browserNs(prefs.nc))),
         switchRow('Voice enhance', 'Removes rumble, adds clarity and evens out loud and quiet speech.', 'enhance', () => micChanged(false)),
         switchRow('Echo cancellation', 'Stops the others hearing themselves through your speakers.', 'ec', () => micChanged(true)),
         switchRow('Automatic volume', 'Keeps your microphone at a steady level.', 'agc', () => micChanged(true))),
@@ -2098,7 +2101,7 @@ function openPop(uid, anchor) {
 const micConstraints = () => {
   // Strong uses RNNoise instead of the browser's own filter; both at once
   // would muffle the voice. Where RNNoise cannot run, the browser's stays on.
-  const ns = prefs.nc === 'standard' || (prefs.nc === 'strong' && !rnnoiseCan());
+  const ns = browserNs(prefs.nc);
   const c = { echoCancellation: !!prefs.ec, noiseSuppression: ns, autoGainControl: !!prefs.agc };
   if (prefs.mic) c.deviceId = { ideal: prefs.mic };
   return c;
@@ -2156,6 +2159,8 @@ const ctxLive = (ctx) => !!ctx && ctx.state === 'running';
 // THIRD_PARTY_NOTICES.md). About 1-2% of one processor core.
 const RNN_ID = '@sapphi-red/web-noise-suppressor/rnnoise';
 const rnnoiseCan = () => !!(window.AudioWorkletNode && window.WebAssembly && WebAssembly.validate);
+// Whether the browser's own noise filter is asked for with this setting.
+function browserNs(nc) { return nc === 'standard' || (nc === 'strong' && !rnnoiseCan()); }
 let rnnWasm = null; // promise of the model and code, fetched once per page
 const rnnLoads = new WeakMap(); // sound engine -> promise of the loaded worklet
 function rnnoiseSimd() {
@@ -2203,6 +2208,10 @@ async function buildMic(ctx, stream) {
   const plain = { track: raw, an: null, stop() {} };
   const strong = prefs.nc === 'strong', enhance = !!prefs.enhance;
   // A paused engine would send silence, so then the microphone goes out as it is.
+  if (raw && strong && !ctxLive(ctx)) {
+    // No sound engine for RNNoise yet: let the browser filter meanwhile.
+    raw.applyConstraints(Object.assign({}, raw.getConstraints(), { noiseSuppression: true })).catch(() => {});
+  }
   if (!raw || !ctxLive(ctx) || (!strong && !enhance)) return plain;
   V.nc = null; // which noise filter runs, for the mic test and checks
   const nodes = [];
@@ -2230,6 +2239,8 @@ async function buildMic(ctx, stream) {
           tail = tail.connect(mk(new AudioWorkletNode(ctx, 'spot-gate', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit' })));
           V.nc = 'gate';
         } catch { V.nc = 'none'; /* no worklets here: carry on without */ }
+        // The browser's own filter was left off for RNNoise: turn it back on.
+        raw.applyConstraints(Object.assign({}, raw.getConstraints(), { noiseSuppression: true })).catch(() => {});
       }
     }
     if (enhance) {
