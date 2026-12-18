@@ -42,6 +42,7 @@ const ICONS = {
   trash: 'M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5',
   x: 'M18 6 6 18M6 6l12 12',
   play: 'M8 5.5v13l11-6.5z',
+  check: 'M20 6 9 17l-5-5',
   users: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8',
   menu: 'M3 6h18M3 12h18M3 18h18',
   leave: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
@@ -92,7 +93,7 @@ const savedPrefs = LS.get('prefs', {}) || {};
 const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
   voiceQ: 'standard', nc: 'standard', enhance: true, ec: true, agc: true,
-  cam: '', camRes: '720', camFps: 30,
+  cam: '', camRes: '720', camFps: 30, hearSelf: true,
   screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
@@ -1451,22 +1452,35 @@ function settingsDialog(section) {
   });
 
   // ---- microphone test ----
-  // In a call the bar shows the sound the others get. Outside a call the
-  // microphone is opened just for the test, with the same processing.
+  // Always shows what the microphone itself picks up, with Spot's processing,
+  // even while you are muted in a call. "Hear myself" plays it back.
   let test = null;
   const testFill = h('i');
   const testBar = h('div', { class: 'level', role: 'meter', 'aria-label': 'Microphone level', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': 0 }, testFill);
   const testBtn = h('button', { class: 'btn', type: 'button', onclick: () => (test ? testStop() : testStart()) }, 'Test microphone');
-  const testNote = h('small', null, 'Speak and watch the bar move.');
+  const IDLE = 'Speak and watch the bar move.';
+  const testNote = h('small', null, IDLE);
   const testPaint = (pct) => { testFill.style.width = pct + '%'; testBar.setAttribute('aria-valuenow', String(Math.round(pct))); };
+  const hearBox = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: !!prefs.hearSelf,
+    onchange: () => { prefs.hearSelf = hearBox.checked; applyPrefs(); if (test && test.out) test.out.muted = !prefs.hearSelf; } });
+  const hearRow = h('label', { class: 'set-row' }, words('Hear myself during the test', 'Plays your voice back. Use headphones, or you may hear an echo.'), hearBox);
+  const say = (text, bad) => { if (testNote.textContent !== text) testNote.textContent = text; testNote.classList.toggle('bad', !!bad); };
+  const MIC_ERRORS = {
+    NotAllowedError: 'Spot is not allowed to use the microphone. Allow it in Windows Settings > Privacy & security > Microphone, then try again.',
+    SecurityError: 'Spot is not allowed to use the microphone on this page.',
+    NotFoundError: 'No microphone found. Plug one in, then try again.',
+    NotReadableError: 'The microphone is busy or not working. Close other programs that use it, then try again.',
+    AbortError: 'The microphone could not be started. Try again, or pick another one above.',
+  };
   function testStop() {
     const t = test;
     test = null;
     testBtn.textContent = 'Test microphone';
-    testNote.textContent = 'Speak and watch the bar move.';
+    say(IDLE);
     testPaint(0);
     if (!t) return;
-    clearInterval(t.timer);
+    clearInterval(t.timer); clearTimeout(t.slow);
+    if (t.out) { t.out.pause(); t.out.srcObject = null; }
     if (t.chain) t.chain.stop();
     if (t.src) { try { t.src.disconnect(); } catch { /* already gone */ } }
     stopStream(t.stream);
@@ -1474,52 +1488,88 @@ function settingsDialog(section) {
   }
   async function testStart() {
     testStop();
-    const t = test = { live: !!V.channel, shown: 0 };
+    const t = test = { live: !!V.channel, call: V.stream, shown: 0, peak: -100, since: Date.now() };
     testBtn.textContent = 'Stop test';
-    testNote.textContent = t.live ? 'You are in a call: the bar shows what the others hear from you.' : 'Speak and watch the bar move. Nobody hears this test.';
-    if (!t.live) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      try {
-        if (!md || !md.getUserMedia || !AC) throw new Error('no microphone here');
-        t.ctx = new AC();
-        const woke = wake(t.ctx);
-        t.stream = await openMic();
-        await woke;
-        if (test === t) t.chain = await buildMic(t.ctx, t.stream);
-      } catch {
-        if (test === t) { testStop(); toast('Microphone not available. Allow microphone access to test it.', true); }
-        else { stopStream(t.stream); if (t.ctx) t.ctx.close().catch(() => {}); }
-        return;
+    say('Opening the microphone…');
+    const AC = window.AudioContext || window.webkitAudioContext;
+    // Windows or the page may be asking for permission first.
+    t.slow = setTimeout(() => { if (test === t && !t.stream) say('Waiting for the microphone. If Spot asks to use it, choose Allow.'); }, 1500);
+    try {
+      if (!md || !md.getUserMedia || !AC) throw Object.assign(new Error('no mic'), { name: 'NotFoundError' });
+      t.ctx = new AC();
+      const woke = wake(t.ctx);
+      const callTrack = t.live && V.stream && V.stream.getAudioTracks().find((k) => k.readyState === 'live');
+      if (callTrack) {
+        // The microphone the call uses, unmuted for the test only.
+        const copy = callTrack.clone();
+        copy.enabled = true;
+        t.stream = new MediaStream([copy]);
+      } else {
+        try { t.stream = await openMic(); }
+        catch (e) {
+          // A saved microphone that is gone: try the default one.
+          if (!prefs.mic || !/NotFound|Overconstrained/.test(e && e.name)) throw e;
+          t.stream = await md.getUserMedia({ audio: true });
+        }
       }
-      // Stopped, or started again, while the microphone was opening.
-      if (test !== t) { if (t.chain) t.chain.stop(); stopStream(t.stream); t.ctx.close().catch(() => {}); return; }
-      t.an = t.chain.an;
-      if (!t.an) {
-        try {
-          t.src = t.ctx.createMediaStreamSource(t.stream);
-          t.an = t.ctx.createAnalyser(); t.an.fftSize = 512;
-          t.src.connect(t.an);
-        } catch { testStop(); return toast('The microphone test is not available here.', true); }
-      }
-      t.buf = new Uint8Array(t.an.fftSize);
-      fillDevices(); // microphone names are readable now
+      await woke;
+      if (test === t) t.chain = await buildMic(t.ctx, t.stream);
+    } catch (e) {
+      if (test === t) { const msg = MIC_ERRORS[e && e.name] || 'The microphone could not be opened. Try again, or pick another one above.'; testStop(); say(msg, true); }
+      else { stopStream(t.stream); if (t.ctx) t.ctx.close().catch(() => {}); }
+      return;
     }
+    // Stopped, or started again, while the microphone was opening.
+    if (test !== t) { if (t.chain) t.chain.stop(); stopStream(t.stream); t.ctx.close().catch(() => {}); return; }
+    clearTimeout(t.slow);
+    t.an = t.chain.an;
+    if (!t.an) {
+      try {
+        t.src = t.ctx.createMediaStreamSource(t.stream);
+        t.an = t.ctx.createAnalyser(); t.an.fftSize = 512;
+        t.src.connect(t.an);
+      } catch { testStop(); say('The microphone test is not available here.', true); return; }
+    }
+    t.buf = new Uint8Array(t.an.fftSize);
+    // Played back through an <audio> element, so the call's sound engine is not involved.
+    t.out = h('audio', { autoplay: true });
+    t.out.srcObject = new MediaStream([t.chain.track || t.stream.getAudioTracks()[0]]);
+    t.out.muted = !prefs.hearSelf;
+    t.out.play().catch(() => {});
+    const ok = () => {
+      const text = t.live && (V.muted || V.deaf || smuted(S.me))
+        ? 'You are muted in the call: only you see this test.'
+        : t.live ? 'You are in a call: the others hear this too.' : 'Speak and watch the bar move. Nobody else hears this test.';
+      if (testNote.textContent !== text) say(text);
+    };
+    ok();
+    fillDevices(); // microphone names are readable now
     t.timer = setInterval(() => {
       if (test !== t) return clearInterval(t.timer);
-      // The window is gone, or a call started or ended under the test.
-      if (!veil.isConnected || t.live !== !!V.channel) return testStop();
-      let an = t.an, buf = t.buf;
-      if (t.live) { const m = V.meters.get(S.me); if (!m) return testPaint(0); an = m.an; buf = m.buf; }
+      // The window is gone: stop. A call started or ended: start again with its microphone.
+      if (!veil.isConnected) return testStop();
+      // The call's microphone was opened again (another device or setting).
+      if (t.live !== !!V.channel || (t.live && V.stream && V.stream !== t.call)) return testStart();
       // -60 dB .. 0 dB shown as 0 .. 100%; falls back smoothly.
-      const db = 20 * Math.log10(Math.max(level(an, buf), 1e-5));
+      const db = 20 * Math.log10(Math.max(level(t.an, t.buf), 1e-5));
+      t.peak = Math.max(t.peak, db);
       t.shown = Math.max(Math.min(100, Math.max(0, (db + 60) / 60 * 100)), t.shown - 5);
       testPaint(t.shown);
+      // Pure silence for a few seconds: the microphone sends nothing. The
+      // warning stays until sound arrives.
+      const track = t.stream.getAudioTracks()[0];
+      if (!track || track.readyState !== 'live') t.dead = true;
+      else if (db > -75) { t.dead = false; t.peak = -100; t.since = Date.now(); }
+      else if (Date.now() - t.since > 3500 && t.peak < -75) t.dead = true;
+      if (t.dead) say('No sound is reaching Spot from this microphone. Check that it is not muted in Windows, or pick another one above.', true);
+      else ok();
     }, 50);
   }
   stops.push(testStop);
   leave.voice = testStop;
   // A microphone setting changed: apply it to the call, and to a running test.
-  const micChanged = (reopen) => { micRefresh(reopen); if (test && !test.live) testStart(); };
+  // In a call with a reopened microphone, the test follows the call's new one by itself.
+  const micChanged = (reopen) => { micRefresh(reopen); if (test && !(test.live && reopen)) setTimeout(() => { if (test) testStart(); }, 300); };
 
   // ---- Voice ----
   function voice(pane) {
@@ -1527,7 +1577,7 @@ function settingsDialog(section) {
       card('Microphone',
         h('label', { class: 'set-row' }, words('Microphone', 'The device your voice is recorded with.'), micSel),
         h('div', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Check your microphone'), testNote), testBtn),
-        testBar),
+        testBar, hearRow),
       card('Clear sound',
         pickRow('Noise cancellation', 'Standard removes steady noise such as fans. Strong also turns the microphone down between your words, which hides quiet room noise.', 'nc', NC_MODES,
           (old) => micChanged((old === 'off') !== (prefs.nc === 'off'))),
@@ -1577,13 +1627,37 @@ function settingsDialog(section) {
   }
 
   // ---- Notifications ----
+  // Asks the desktop program (it shows a Yes/No box), then checks again.
+  function askDesktopNotify() {
+    return new Promise((done) => {
+      const timer = setTimeout(() => finish(false), 120000);
+      const onAnswer = (e) => finish(!!(e && e.detail && e.detail.ok));
+      async function finish(ok) {
+        clearTimeout(timer);
+        window.removeEventListener('spot-notify', onAnswer);
+        if (!ok) return done('denied');
+        // Saving the answer takes a moment.
+        for (let i = 0; i < 10; i++) {
+          let p = 'denied';
+          try { p = await Notification.requestPermission(); } catch { /* unsupported */ }
+          if (p === 'granted') return done(p);
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        done('denied');
+      }
+      window.addEventListener('spot-notify', onAnswer);
+      ipc('app:notify:allow');
+    });
+  }
   function notifications(pane) {
     pane.append(card(null,
       switchRow('Desktop notifications', 'Shows new messages when this window is not in front.', 'notify', async (box) => {
         if (!box.checked) return;
         let p = 'denied';
         try { p = await Notification.requestPermission(); } catch { /* unsupported */ }
-        if (p !== 'granted') { prefs.notify = false; box.checked = false; applyPrefs(); toast('Notifications are blocked for this page.', true); }
+        // The desktop program asks you itself for a server you joined.
+        if (p !== 'granted' && desktop) p = await askDesktopNotify();
+        if (p !== 'granted') { prefs.notify = false; box.checked = false; applyPrefs(); toast('Notifications are off for this server.', true); }
       })));
   }
 
@@ -2831,17 +2905,52 @@ function wire() {
 
   // Downloads in the desktop program: it saves the file to the Downloads
   // folder and tells the page how it went. A browser shows its own download bar.
-  const downloads = new Map(); // download id -> the "Downloading…" toast
+  // Each download gets a pop-up card in the corner: "Downloading…", then
+  // "Downloaded" with Open and Show in folder.
+  const downloads = new Map(); // download id -> its card
+  const dlStack = h('div', { class: 'dl-stack', 'aria-live': 'polite' });
+  // Outside #layer: dialogs cover it, and signing out does not remove it.
+  document.body.append(dlStack);
+  function dlCard(id, name, state, openable) {
+    let card = downloads.get(id);
+    if (!card) {
+      card = h('section', { class: 'dl-card glass', role: 'status' });
+      // The mouse or the keyboard on a card keeps it open.
+      card.addEventListener('mouseenter', () => { card.hover = true; });
+      card.addEventListener('mouseleave', () => { card.hover = false; });
+      card.addEventListener('focusin', () => { card.focused = true; });
+      card.addEventListener('focusout', () => { card.focused = false; });
+      card.close = () => { clearInterval(card.timer); card.remove(); if (downloads.get(id) === card) downloads.delete(id); };
+      downloads.set(id, card);
+      dlStack.append(card);
+      while (dlStack.children.length > 4) dlStack.firstElementChild.close();
+    }
+    const close = card.close;
+    const done = state === 'done', failed = state === 'failed';
+    card.className = 'dl-card glass' + (done ? ' done' : failed ? ' failed' : '');
+    card.replaceChildren(
+      h('span', { class: 'dl-ic' }, icon(done ? 'check' : failed ? 'x' : 'download', 20)),
+      h('div', { class: 'dl-text' },
+        h('b', null, done ? 'Downloaded' : failed ? 'Download failed' : 'Downloading…'),
+        h('span', { title: name }, name),
+        !done && !failed && h('div', { class: 'dl-bar' }, h('i')),
+        done && h('div', { class: 'dl-acts' },
+          openable && h('button', { class: 'btn small primary', type: 'button', onclick: () => { ipc('app:open:' + id); close(); } }, 'Open'),
+          h('button', { class: 'btn small' + (openable ? '' : ' primary'), type: 'button', onclick: () => { ipc('app:reveal:' + id); close(); } }, 'Show in folder'))),
+      h('button', { class: 'ibtn', type: 'button', title: 'Close', 'aria-label': 'Close', onclick: close }, icon('x', 16)));
+    // Finished cards close by themselves after a while, unless the mouse is on them.
+    clearInterval(card.timer);
+    if (done || failed) {
+      let left = done ? 15 : 10;
+      card.timer = setInterval(() => { if (!card.hover && !card.focused && --left <= 0) close(); }, 1000);
+    }
+  }
   window.addEventListener('spot-download', (e) => {
     const d = (e && e.detail) || {};
     const id = Number(d.id);
     if (!desktop || !Number.isSafeInteger(id)) return;
-    const name = String(d.name || 'file').slice(0, 120);
-    const old = downloads.get(id);
-    downloads.delete(id);
-    if (d.state === 'started') downloads.set(id, toast('Downloading ' + name + '…', false, { ms: 30 * 60000, replace: old }));
-    else if (d.state === 'done') toast('Saved ' + name + ' to Downloads', false, { ms: 10000, replace: old, action: { label: 'Show in folder', run: () => ipc('app:reveal:' + id) } });
-    else if (d.state === 'failed') toast('Could not download ' + name + '.', true, { replace: old });
+    if (d.state !== 'started' && d.state !== 'done' && d.state !== 'failed') return;
+    dlCard(id, String(d.name || 'file').slice(0, 120), d.state, d.openable === true);
   });
 
   $('#messages').addEventListener('scroll', () => {

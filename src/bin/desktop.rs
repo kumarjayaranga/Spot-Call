@@ -216,6 +216,8 @@ struct Download {
     /// server that was joined.
     own: bool,
     done: bool,
+    /// "Open" was already asked about once (joined servers only).
+    asked_open: bool,
 }
 
 /// At most this many files are saved at the same time.
@@ -355,6 +357,52 @@ fn reveal(path: &Path) {
     }
 }
 
+/// Files that only hold data (pictures, sound, video, documents). Anything
+/// else, such as a program or a script, is shown in its folder instead of
+/// being opened, so a download can never start a program by one click.
+fn safe_to_open(path: &Path) -> bool {
+    const DATA: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "avif", "mp4", "webm", "mov", "mkv", "avi", "m4v", "mp3", "wav", "ogg",
+        "m4a", "flac", "aac", "opus", "pdf", "txt", "md", "csv", "log", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
+        "ods", "odp",
+    ];
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    path.is_file() && DATA.contains(&ext.as_str())
+}
+
+/// Saves "notifications allowed" for one origin in the web view's profile.
+#[cfg(windows)]
+fn set_notifications_allowed(webview: &WebView, origin: &str) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Profile4, ICoreWebView2_13, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    };
+    use windows_core::{Interface, HSTRING};
+    use wry::WebViewExtWindows;
+    let done = webview2_com::SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+    // Older WebView2 runtimes lack these interfaces: then nothing changes.
+    unsafe {
+        let Ok(view) = webview.webview().cast::<ICoreWebView2_13>() else { return };
+        let Ok(profile) = view.Profile() else { return };
+        let Ok(profile) = profile.cast::<ICoreWebView2Profile4>() else { return };
+        let _ = profile.SetPermissionState(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, &HSTRING::from(origin), COREWEBVIEW2_PERMISSION_STATE_ALLOW, &done);
+    }
+}
+
+/// Opens a file with the program Windows uses for its type.
+fn open_file(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer.exe opens a file with its default program; the path goes
+        // in quotes (a file name cannot contain a quote).
+        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", path.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
 struct Shell {
     data: PathBuf,
     settings: Settings,
@@ -377,6 +425,8 @@ struct Shell {
     /// Where this copy listens for "show your window" (see `listen_for_wake`).
     wake_port: Option<u16>,
     updater: updater::Updater,
+    /// A native question is open (the window stays usable behind it).
+    prompting: bool,
     /// Joined servers shown in this run: page origin -> what was typed to
     /// join (invite code or address). An update's restart returns there.
     joined: HashMap<String, String>,
@@ -572,7 +622,7 @@ impl Shell {
                     return false;
                 };
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                s.downloads.push(Download { id, url, path: target.clone(), page: page.clone(), own, done: false });
+                s.downloads.push(Download { id, url, path: target.clone(), page: page.clone(), own, done: false, asked_open: false });
                 drop(s);
                 *path = target;
                 let _ = started_proxy.send_event(Ev::Download { id, name, state: "started", page });
@@ -663,6 +713,43 @@ impl Shell {
     }
 
     /// Send the launcher page what it should display.
+    /// The window handle that native questions belong to.
+    fn owner(&self) -> isize {
+        #[cfg(windows)]
+        if let Some((_, window)) = &self.win {
+            use tao::platform::windows::WindowExtWindows;
+            return window.hwnd();
+        }
+        0
+    }
+
+    /// A joined server's page asks to show notifications (its Settings
+    /// switch). The web view refuses those by itself, and remembers it, so
+    /// Spot asks the person here and saves their answer for that server.
+    /// The page hears the result as a 'spot-notify' event.
+    fn ask_notifications(&mut self) {
+        let current = self.shared.lock().unwrap().current.clone();
+        if !current.starts_with("http://127.0.0.1:") || self.prompting {
+            return;
+        }
+        self.prompting = true;
+        let yes = confirm(
+            self.owner(),
+            "Allow notifications from this server?\n\nSpot will show its new messages in the corner of the screen \
+            while the Spot window is not in front. You can turn them off again in Settings.",
+        );
+        self.prompting = false;
+        // The page may have changed while the question was open.
+        let still = origin_of(&self.shared.lock().unwrap().current) == origin_of(&current);
+        if let (true, Some((webview, _))) = (still, &self.win) {
+            #[cfg(windows)]
+            if yes {
+                set_notifications_allowed(webview, origin_of(&current));
+            }
+            let _ = webview.evaluate_script(&format!("window.dispatchEvent(new CustomEvent('spot-notify',{{detail:{{ok:{yes}}}}}))"));
+        }
+    }
+
     fn push_state(&self) {
         if !self.at_launcher() {
             return;
@@ -793,7 +880,9 @@ impl Shell {
     fn push_download(&self, id: u64, name: &str, state: &str, page: &str) {
         let same = origin_of(&self.shared.lock().unwrap().current) == origin_of(page);
         if let (true, Some((webview, _))) = (same, &self.win) {
-            let detail = json!({ "id": id, "name": name, "state": state });
+            let openable = state == "done"
+                && self.shared.lock().unwrap().downloads.iter().any(|d| d.id == id && safe_to_open(&d.path));
+            let detail = json!({ "id": id, "name": name, "state": state, "openable": openable });
             let _ = webview.evaluate_script(&format!("window.dispatchEvent(new CustomEvent('spot-download',{{detail:{detail}}}))"));
         }
     }
@@ -960,6 +1049,7 @@ impl Shell {
                 }
             }
             // Only this program's own pages may change the setting.
+            "notify:allow" => self.ask_notifications(),
             "update:auto:on" | "update:auto:off" => {
                 if own {
                     let on = cmd.ends_with(":on");
@@ -971,17 +1061,44 @@ impl Shell {
                 }
             }
             _ => {
-                if let Some(id) = cmd.strip_prefix("reveal:").and_then(|n| n.parse::<u64>().ok()) {
+                let (open, rest) = match cmd.strip_prefix("open:") {
+                    Some(r) => (true, Some(r)),
+                    None => (false, cmd.strip_prefix("reveal:")),
+                };
+                if let Some(id) = rest.and_then(|n| n.parse::<u64>().ok()) {
                     // Only a file saved in this run, for the server that sent it.
-                    let s = self.shared.lock().unwrap();
-                    let path = s
+                    let mut s = self.shared.lock().unwrap();
+                    let found = s
                         .downloads
-                        .iter()
+                        .iter_mut()
                         .find(|d| d.id == id && d.done && origin_of(&d.page) == origin_of(uri))
-                        .map(|d| d.path.clone());
+                        .map(|d| {
+                            let first = !d.asked_open;
+                            if open && !d.own {
+                                d.asked_open = true;
+                            }
+                            (d.path.clone(), d.own, first)
+                        });
                     drop(s);
-                    if let Some(path) = path {
-                        reveal(&path);
+                    if let Some((path, own, first)) = found {
+                        if !open || !safe_to_open(&path) {
+                            reveal(&path);
+                        } else if own {
+                            open_file(&path);
+                        } else if first && !self.prompting {
+                            // A joined server's page could post "open" without
+                            // any click, so the person confirms it here, once.
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            self.prompting = true;
+                            let yes = confirm(
+                                self.owner(),
+                                &format!("Open \"{name}\"?\n\nIt came from a server you joined. Only open it if you trust the person who sent it."),
+                            );
+                            self.prompting = false;
+                            if yes {
+                                open_file(&path);
+                            }
+                        }
                     }
                 }
             }
@@ -1701,6 +1818,7 @@ fn main() {
         online: None,
         wake_port,
         updater,
+        prompting: false,
         joined: HashMap::new(),
         page_later: HashMap::new(),
         page_check: None,

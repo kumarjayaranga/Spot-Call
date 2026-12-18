@@ -1,6 +1,6 @@
 [package]
 name = "ma-servers"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 description = "Spot: a self-hosted, open-source community chat app with text and voice channels."
@@ -25,7 +25,7 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:wry", "dep:tao", "dep:tray-icon", "dep:reqwest", "dep:dirs"]
+desktop = ["dep:wry", "dep:tao", "dep:tray-icon", "dep:reqwest", "dep:dirs", "dep:webview2-com", "dep:windows-core"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "time", "signal", "io-util"] }
@@ -52,6 +52,12 @@ tray-icon = { version = "0.28", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 # Finds the user's Downloads folder.
 dirs = { version = "7", optional = true }
+
+# Windows: lets the desktop program change the web view's saved permissions
+# (the same versions wry already uses).
+[target.'cfg(windows)'.dependencies]
+webview2-com = { version = "0.39", optional = true }
+windows-core = { version = "0.62", optional = true }
 
 [build-dependencies]
 winresource = "0.1"
