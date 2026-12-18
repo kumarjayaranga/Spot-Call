@@ -136,15 +136,11 @@ struct Settings {
 
 impl Settings {
     fn load(path: &Path) -> Self {
-        let raw: Option<serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        // Settings from Spot 0.3 and older have no "reopen": the newest
-        // server in Recent was the last one joined.
-        let old = raw.as_ref().is_some_and(|v| v.get("reopen").is_none());
-        let mut s: Settings = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let mut s: Settings = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         s.rename_old_codes();
-        if old && !s.autohost {
-            s.reopen = s.recent.first().map(|r| r.addr.clone());
-        }
         s
     }
     /// Invite codes saved before the rename start with "ma-". The same
@@ -1681,6 +1677,23 @@ fn wake_existing(data: &Path, join: Option<&str>) -> bool {
     join.is_some_and(|code| ask(&format!("ma-join {code}"))) || ask("ma-show")
 }
 
+/// What decides whether Spot looks on the clipboard for an invite.
+struct FirstStart {
+    /// Started by Install (not by an update).
+    just_installed: bool,
+    /// This data folder was asked about before.
+    asked_before: bool,
+    /// Started to join or host something already.
+    told_what_to_do: bool,
+    /// Already has servers in Recent, or hosts.
+    knows_servers: bool,
+}
+
+/// Only right after Install, once, and only for a Spot with nothing to do yet.
+fn ask_clipboard_invite(f: FirstStart) -> bool {
+    f.just_installed && !f.asked_before && !f.told_what_to_do && !f.knows_servers
+}
+
 /// Finds a whole invite code ("spot-" and 64 hex digits, or the older
 /// "ma-") in a code, an invite link or any text, in lower case.
 fn invite_in(text: &str) -> Option<String> {
@@ -1788,8 +1801,9 @@ fn copy_tree(from: &Path, to: &Path, top: bool, deadline: std::time::Instant, fa
     for entry in entries.flatten() {
         let name = entry.file_name();
         // The old copy's wake port: copied, it would make this copy try to
-        // wake a program that has quit.
-        if top && name == "desktop.port" {
+        // wake a program that has quit. The invite question is the
+        // installed copy's own (see main).
+        if top && (name == "desktop.port" || name == "invite-checked") {
             continue;
         }
         let (src, dst) = (entry.path(), to.join(&name));
@@ -1931,14 +1945,22 @@ fn main() {
     // downloaded file does not ask, and does not mark it as asked).
     let marker = data.join("invite-checked");
     let mut clipboard_invite = None;
-    if is_installed() && migrate_from.is_some() && !after_update && !marker.exists() {
+    let installed = is_installed();
+    if installed {
         let fresh = Settings::load(&data.join("desktop.json"));
-        if join_now.is_none() && !host_now && fresh.recent.is_empty() && !fresh.autohost {
+        let ask = ask_clipboard_invite(FirstStart {
+            just_installed: migrate_from.is_some() && !after_update,
+            asked_before: marker.exists(),
+            told_what_to_do: join_now.is_some() || host_now,
+            knows_servers: !fresh.recent.is_empty() || fresh.autohost,
+        });
+        if ask {
             clipboard_invite = clipboard_text().as_deref().and_then(invite_in);
         }
+        // Only the installed copy marks it; the downloaded file never does,
+        // so Install's copy of its data does not count as asked.
+        let _ = std::fs::write(&marker, "");
     }
-    // Every other start of a data folder that exists counts as checked.
-    let _ = std::fs::write(&marker, "");
     register_link_type();
 
     let mut settings = Settings::load(&data.join("desktop.json"));
@@ -2202,7 +2224,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::invite_in;
+    use super::{ask_clipboard_invite, invite_in, FirstStart};
+
+    #[test]
+    fn clipboard_invite_only_right_after_install() {
+        let base = FirstStart { just_installed: true, asked_before: false, told_what_to_do: false, knows_servers: false };
+        assert!(ask_clipboard_invite(FirstStart { ..base }));
+        assert!(!ask_clipboard_invite(FirstStart { just_installed: false, ..base }));
+        assert!(!ask_clipboard_invite(FirstStart { asked_before: true, ..base }));
+        assert!(!ask_clipboard_invite(FirstStart { told_what_to_do: true, ..base }));
+        assert!(!ask_clipboard_invite(FirstStart { knows_servers: true, ..base }));
+    }
     const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
