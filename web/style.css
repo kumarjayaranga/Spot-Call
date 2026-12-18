@@ -509,3 +509,4 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
 .q-note { margin: 8px 0 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
 .q-note.warn { color: var(--warn, #f0b232); }
 .q-note[hidden] { display: none; }
+.qpop { overflow: auto; }

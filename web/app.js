@@ -257,6 +257,7 @@ function banner(text) {
 }
 
 function dialog(title, build, opts = {}) {
+  if (typeof closeQuality === 'function') closeQuality();
   const close = () => { veil.remove(); document.removeEventListener('keydown', onKey); if (opts.onClose) opts.onClose(); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   const body = h('div', { class: 'stack' });
@@ -1501,6 +1502,7 @@ let settingsClose = null;      // closes the open settings window, if any
 
 function settingsDialog(section) {
   if (settingsClose) return;
+  closeQuality(); closePop();
   const md = navigator.mediaDevices;
   const stops = [];            // clean-up, run once on close
   const leave = {};            // section id -> run when the section is left
@@ -2024,7 +2026,7 @@ function syncPop() {
 }
 function openPop(uid, anchor) {
   const again = V.pop && V.pop.uid === uid;
-  closePop();
+  closePop(); closeQuality();
   const u = S.users.get(uid);
   if (again || !u || uid === S.me) return;
   const mine = heardOf(uid);
@@ -2869,17 +2871,23 @@ function toggleQuality(btn) {
     h('p', { class: 'q-note' }, 'Higher settings need a faster upload: your video goes to each person separately.'));
   const layer = $('#layer');
   layer.append(el);
-  // Above the button, inside the window.
+  // Above the button, inside the window. Held by its bottom edge, so the
+  // notes that come and go make it grow upward, away from the call bar;
+  // too tall for the window, it scrolls.
   const a = btn.getBoundingClientRect(), L = layer.getBoundingClientRect();
-  const w = el.offsetWidth, ht = el.offsetHeight;
+  const w = el.offsetWidth;
   const x = Math.min(Math.max(L.left + 8, a.left + a.width / 2 - w / 2), L.right - w - 8);
-  const y = Math.max(L.top + 8, a.top - ht - 10);
+  const bottom = Math.max(8, L.bottom - a.top + 10);
   el.style.left = (x - L.left) + 'px';
-  el.style.top = (y - L.top) + 'px';
+  el.style.bottom = bottom + 'px';
+  el.style.maxHeight = Math.max(160, L.height - bottom - 8) + 'px';
   paint();
   const q = { el, btn, timer: setInterval(paint, 1500),
     away: (e) => { if (!el.contains(e.target) && !btn.contains(e.target)) closeQuality(); },
-    key: (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeQuality(); } } };
+    key: (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeQuality(); } },
+    // Tabbing out of it closes it too.
+    out: (e) => { const t = e.relatedTarget; if (t && !el.contains(t) && !btn.contains(t)) closeQuality(); } };
+  el.addEventListener('focusout', q.out);
   V.qpop = q;
   btn.setAttribute('aria-expanded', 'true');
   btn.classList.add('active');
