@@ -11,7 +11,7 @@ the host's PC.
 
 ## Install
 
-1. Download `Spot.exe` from the [latest release](https://github.com/codeDJP/Spot-Call/releases/latest) and run it.
+1. Download `Spot.exe` from the [latest release](https://github.com/kumarjayaranga/Spot-Call/releases/latest) and run it.
 2. Click **Install**. It copies itself to your user Programs folder and
    adds Desktop and Start Menu shortcuts. No administrator rights needed.
 
