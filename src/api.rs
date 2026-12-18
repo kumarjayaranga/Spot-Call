@@ -24,9 +24,15 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("style.css", "text/css; charset=utf-8", include_bytes!("../web/style.css")),
     ("icon.png", "image/png", include_bytes!("../assets/icon.png")),
     ("wordmark.png", "image/png", include_bytes!("../assets/wordmark.png")),
+    // Noise cancellation, run in the page (see THIRD_PARTY_NOTICES.md).
+    ("gate-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/gate-worklet.js")),
+    ("rnnoise-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/rnnoise-worklet.js")),
+    ("rnnoise.wasm", "application/wasm", include_bytes!("../web/rnnoise.wasm")),
+    ("rnnoise-simd.wasm", "application/wasm", include_bytes!("../web/rnnoise-simd.wasm")),
 ];
 
-const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+// 'wasm-unsafe-eval' lets the page run WebAssembly (RNNoise); it does not allow eval.
+const PAGE_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; \
 base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -38,6 +44,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/style.css", get(|State(app): S| async move { asset(&app, "style.css") }))
         .route("/icon.png", get(|State(app): S| async move { asset(&app, "icon.png") }))
         .route("/wordmark.png", get(|State(app): S| async move { asset(&app, "wordmark.png") }))
+        .route("/gate-worklet.js", get(|State(app): S| async move { asset(&app, "gate-worklet.js") }))
+        .route("/rnnoise-worklet.js", get(|State(app): S| async move { asset(&app, "rnnoise-worklet.js") }))
+        .route("/rnnoise.wasm", get(|State(app): S| async move { asset(&app, "rnnoise.wasm") }))
+        .route("/rnnoise-simd.wasm", get(|State(app): S| async move { asset(&app, "rnnoise-simd.wasm") }))
         .route("/api/info", get(info))
         .route("/api/register", post(register))
         .route("/api/login", post(login))

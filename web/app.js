@@ -116,7 +116,7 @@ const prefs = Object.assign({
 // Quality choices. Size and frame rate are picked separately; the most bits
 // per second sent to each person follows from the two (see bitrate()).
 const VOICE_Q = { low: ['Low (24 kbps)', 24000], standard: ['Standard (64 kbps)', 64000], high: ['High (128 kbps)', 128000], best: ['Best (256 kbps)', 256000] };
-const NC_MODES = [['off', 'Off'], ['standard', 'Standard'], ['strong', 'Strong']];
+const NC_MODES = [['off', 'Off'], ['standard', 'Standard'], ['strong', 'Strong (AI, RNNoise)']];
 // br: megabits per second at 30 frames a second.
 const CAM_RES = {
   360: { label: '360p', w: 640, h: 360, br: 0.6 },
@@ -1763,7 +1763,7 @@ function settingsDialog(section) {
         h('div', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Check your microphone'), testNote), testBtn),
         testBar, hearRow),
       card('Clear sound',
-        pickRow('Noise cancellation', 'Standard removes steady noise such as fans. Strong also turns the microphone down between your words, which hides quiet room noise.', 'nc', NC_MODES,
+        pickRow('Noise cancellation', 'Standard removes steady noise such as a fan\'s hum. Strong uses RNNoise, an AI noise filter that also takes out keyboard clicks, traffic, music and voices in the background.', 'nc', NC_MODES,
           (old) => micChanged((old === 'off') !== (prefs.nc === 'off'))),
         switchRow('Voice enhance', 'Removes rumble, adds clarity and evens out loud and quiet speech.', 'enhance', () => micChanged(false)),
         switchRow('Echo cancellation', 'Stops the others hearing themselves through your speakers.', 'ec', () => micChanged(true)),
@@ -2096,7 +2096,10 @@ function openPop(uid, anchor) {
 // cancellation. "Strong" and "Voice enhance" are Spot's own, built from Web
 // Audio nodes; the processed sound is what is sent to the others.
 const micConstraints = () => {
-  const c = { echoCancellation: !!prefs.ec, noiseSuppression: prefs.nc !== 'off', autoGainControl: !!prefs.agc };
+  // Strong uses RNNoise instead of the browser's own filter; both at once
+  // would muffle the voice. Where RNNoise cannot run, the browser's stays on.
+  const ns = prefs.nc === 'standard' || (prefs.nc === 'strong' && !rnnoiseCan());
+  const c = { echoCancellation: !!prefs.ec, noiseSuppression: ns, autoGainControl: !!prefs.agc };
   if (prefs.mic) c.deviceId = { ideal: prefs.mic };
   return c;
 };
@@ -2110,7 +2113,10 @@ function audioCtx() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return null;
   try {
-    const ctx = new AC({ latencyHint: 'interactive' });
+    // 48 kHz: RNNoise works at that rate only. The browser converts the
+    // microphone and speakers to it if they use another.
+    let ctx;
+    try { ctx = new AC({ latencyHint: 'interactive', sampleRate: 48000 }); } catch { ctx = new AC({ latencyHint: 'interactive' }); }
     const bus = ctx.createGain();
     const lim = ctx.createDynamicsCompressor();
     lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.002; lim.release.value = 0.12;
@@ -2142,101 +2148,47 @@ const ctxLive = (ctx) => !!ctx && ctx.state === 'running';
 // The numbers were tuned with a simulation (steady, humming and starting
 // noise; loud, quiet and non-stop speech; mute and unmute). Changes should be
 // run through one again: it is easy to trade let-through noise for cut words.
-function gateWorklet() {
-  /* global AudioWorkletProcessor, registerProcessor, sampleRate */
-  class SpotGate extends AudioWorkletProcessor {
-    constructor() {
-      super();
-      this.env = null;                             // slow level, dB (about 40 ms)
-      this.fast = 0;                               // quick level as power (about 10 ms)
-      // Kept per slot of 0.1 s; 0 means "not known".
-      this.mins = new Float32Array(32);            // quietest slow level, last 3.2 s
-      this.tops = new Float32Array(100);           // loudest quick level of slots that may be noise only, last 10 s
-      this.at = 0; this.tat = 0; this.known = 0;
-      this.cur = 0; this.top = -200; this.seen = 0;
-      this.quiet = false;                          // the input is switched off (muted)
-      this.open = false; this.hold = 0; this.gain = 0.06;
-      this.up = 1 - Math.exp(-1 / (0.004 * sampleRate));    // opens in about 4 ms
-      this.down = 1 - Math.exp(-1 / (0.12 * sampleRate));   // closes over about 120 ms
-    }
-    process(inputs, outputs) {
-      const inp = inputs[0], out = outputs[0];
-      if (!inp || !inp.length || !out || !out.length) return true;
-      const n = inp[0].length;
-      let sum = 0;
-      for (let c = 0; c < inp.length; c++) { const d = inp[c]; for (let i = 0; i < n; i++) sum += d[i] * d[i]; }
-      const pw = sum / (n * inp.length);
-      const db = pw > 1e-14 ? 10 * Math.log10(pw) : -140;
-      // Background noise: the quietest moment of the last 3 seconds. Speech
-      // always has short gaps, so talking does not raise it; a fan that
-      // starts up does, within a few seconds.
-      let floor = this.cur, peak = 0;
-      for (let i = 0; i < this.mins.length; i++) if (this.mins[i] < floor) floor = this.mins[i];
-      // A slot well below the floor is from before the noise got louder: out of date.
-      for (let i = 0; i < this.tops.length; i++) { const t = this.tops[i]; if (t < peak && t >= floor - 6) peak = t; }
-      if (db < -110) {
-        // Digital silence: the microphone is muted. That says nothing about
-        // the room, so the estimates wait, and the slot it cut short is dropped.
-        this.quiet = true;
-        this.cur = 0; this.top = -200; this.seen = 0;
-        if (this.open) { this.hold -= n; if (this.hold <= 0) this.open = false; }
-      } else {
-        if (this.quiet || this.env === null) { this.env = floor < 0 ? Math.max(db, floor) : db; this.fast = pw; this.quiet = false; }
-        this.env += (db - this.env) * Math.min(1, n / (0.04 * sampleRate));
-        this.fast += (pw - this.fast) * Math.min(1, n / (0.01 * sampleRate));
-        // The gate goes by this short average, not by single blocks of 3 ms:
-        // those jump far too much in low, humming noise.
-        const quick = 10 * Math.log10(this.fast + 1e-20);
-        if (this.env < this.cur) this.cur = this.env;
-        if (quick > this.top) this.top = quick;
-        if (this.cur < floor) floor = this.cur;
-        this.seen += n;
-        if (this.seen >= 0.1 * sampleRate) {
-          this.mins[this.at] = this.cur; this.at = (this.at + 1) % this.mins.length;
-          // How far the noise itself jumps: only slots that stayed near the
-          // floor count, so loud speech is never taken for it.
-          this.tops[this.tat] = this.top <= floor + 14 ? this.top : 0; this.tat = (this.tat + 1) % this.tops.length;
-          if (this.known < 1000) this.known++;
-          this.cur = 0; this.top = -200; this.seen = 0;
-        }
-        // Opens 8 dB above the noise floor. Uneven noise (a fan, hum) jumps
-        // higher than that, so the gate also stays 8 dB above the calmest
-        // tenth of a second of the last 10 seconds, up to 14 dB above the
-        // floor. In the first second nothing is known yet and all passes.
-        let openAt = -62;
-        if (this.known >= 10) {
-          openAt = floor + 8;
-          if (peak < 0) openAt = Math.max(openAt, Math.min(peak + 8, floor + 14));
-          openAt = Math.max(-62, Math.min(-30, openAt));
-        }
-        if (quick > openAt) {
-          // The hold grows while the sound lasts: a word gets the full 280 ms, a click much less.
-          this.open = true;
-          this.hold = Math.min(0.28 * sampleRate, Math.max(this.hold, 0.05 * sampleRate) + 4 * n);
-        } else if (this.open && quick < openAt - 4) { this.hold -= n; if (this.hold <= 0) this.open = false; }
-      }
-      const target = this.open ? 1 : 0.06;         // closed is 24 dB quieter, not silent
-      const k = target > this.gain ? this.up : this.down;
-      let g = this.gain;
-      for (let c = 0; c < out.length; c++) {
-        const src = inp[Math.min(c, inp.length - 1)], dst = out[c];
-        g = this.gain;
-        for (let i = 0; i < n; i++) { g += (target - g) * k; dst[i] = src[i] * g; }
-      }
-      this.gain = g;
-      return true;
-    }
-  }
-  registerProcessor('spot-gate', SpotGate);
+// ---- RNNoise ----
+// Strong noise cancellation: RNNoise (xiph.org), a small neural network that
+// takes keyboard, fans, traffic and voices in the background out of the
+// microphone, run as WebAssembly in an AudioWorklet (from
+// @sapphi-red/web-noise-suppressor and shiguredo/rnnoise-wasm; see
+// THIRD_PARTY_NOTICES.md). About 1-2% of one processor core.
+const RNN_ID = '@sapphi-red/web-noise-suppressor/rnnoise';
+const rnnoiseCan = () => !!(window.AudioWorkletNode && window.WebAssembly && WebAssembly.validate);
+let rnnWasm = null; // promise of the model and code, fetched once per page
+const rnnLoads = new WeakMap(); // sound engine -> promise of the loaded worklet
+function rnnoiseSimd() {
+  // A tiny module that uses SIMD instructions: valid only where they exist.
+  try { return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])); } catch { return false; }
 }
+// Answers an RNNoise node on `ctx`, or throws when it cannot run here.
+async function rnnoiseNode(ctx) {
+  if (!rnnoiseCan() || !ctx.audioWorklet) throw new Error('no worklet');
+  if (ctx.sampleRate !== 48000) throw new Error('RNNoise needs 48 kHz');
+  if (!rnnWasm) {
+    rnnWasm = fetch(rnnoiseSimd() ? '/rnnoise-simd.wasm' : '/rnnoise.wasm').then((r) => {
+      if (!r.ok) throw new Error('rnnoise ' + r.status);
+      return r.arrayBuffer();
+    });
+    rnnWasm.catch(() => { rnnWasm = null; }); // try again next time
+  }
+  let p = rnnLoads.get(ctx);
+  if (!p) { p = ctx.audioWorklet.addModule('/rnnoise-worklet.js'); rnnLoads.set(ctx, p); p.catch(() => rnnLoads.delete(ctx)); }
+  const [bin] = await Promise.all([rnnWasm, p]);
+  return new AudioWorkletNode(ctx, RNN_ID, {
+    numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit',
+    processorOptions: { maxChannels: 1, wasmBinary: bin },
+  });
+}
+
 const gateLoads = new WeakMap(); // sound engine -> promise of the loaded worklet
 function gateReady(ctx) {
   if (!ctx.audioWorklet || !window.AudioWorkletNode) return Promise.reject(new Error('no worklet'));
   let p = gateLoads.get(ctx);
   if (!p) {
-    const url = URL.createObjectURL(new Blob(['(' + gateWorklet + ')()'], { type: 'text/javascript' }));
-    p = ctx.audioWorklet.addModule(url);
-    p.then(() => URL.revokeObjectURL(url), () => URL.revokeObjectURL(url));
+    // From a file on this server: the page's security policy does not allow blob: scripts.
+    p = ctx.audioWorklet.addModule('/gate-worklet.js');
     gateLoads.set(ctx, p);
   }
   return p;
@@ -2245,16 +2197,21 @@ function gateReady(ctx) {
 // Builds the microphone's processing chain on `ctx` and answers
 // { track, an, stop }: the track to send, an analyser on the processed sound
 // (null when the microphone is sent as it is) and a clean-up function.
-//   microphone -> high-pass -> [noise gate] -> [presence, compressor, trim, limiter] -> out
+//   microphone -> high-pass -> [RNNoise, or the noise gate] -> [presence, compressor, trim, limiter] -> out
 async function buildMic(ctx, stream) {
   const raw = stream.getAudioTracks()[0] || null;
   const plain = { track: raw, an: null, stop() {} };
   const strong = prefs.nc === 'strong', enhance = !!prefs.enhance;
   // A paused engine would send silence, so then the microphone goes out as it is.
   if (!raw || !ctxLive(ctx) || (!strong && !enhance)) return plain;
+  V.nc = null; // which noise filter runs, for the mic test and checks
   const nodes = [];
   const mk = (n) => { nodes.push(n); return n; };
-  const drop = () => { for (const n of nodes) { try { n.disconnect(); } catch { /* already gone */ } } };
+  const drop = () => {
+    // RNNoise frees its WebAssembly memory only when told to.
+    if (nodes.rnn) { try { nodes.rnn.port.postMessage('destroy'); } catch { /* gone */ } }
+    for (const n of nodes) { try { n.disconnect(); } catch { /* already gone */ } }
+  };
   try {
     let tail = mk(ctx.createMediaStreamSource(stream));
     const hp = mk(ctx.createBiquadFilter());       // rumble, hum, desk knocks
@@ -2262,9 +2219,18 @@ async function buildMic(ctx, stream) {
     tail = tail.connect(hp);
     if (strong) {
       try {
-        await gateReady(ctx);
-        tail = tail.connect(mk(new AudioWorkletNode(ctx, 'spot-gate', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit' })));
-      } catch { /* no worklets here: carry on without the gate */ }
+        const rnn = mk(await rnnoiseNode(ctx));
+        nodes.rnn = rnn;
+        tail = tail.connect(rnn);
+        V.nc = 'rnnoise';
+      } catch {
+        // RNNoise cannot run here: the gate is next best.
+        try {
+          await gateReady(ctx);
+          tail = tail.connect(mk(new AudioWorkletNode(ctx, 'spot-gate', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit' })));
+          V.nc = 'gate';
+        } catch { V.nc = 'none'; /* no worklets here: carry on without */ }
+      }
     }
     if (enhance) {
       const pres = mk(ctx.createBiquadFilter());   // a little clarity around 3 kHz
