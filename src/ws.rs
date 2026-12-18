@@ -338,6 +338,12 @@ fn channel_kind(app: &App, me: &User, id: u64) -> Option<String> {
     app.channels.read().unwrap().iter().find(|c| c.id == id && App::can_see(me, c)).map(|c| c.kind.clone())
 }
 
+/// Whether user `uid` may see channel `id` right now (fresh lookup).
+fn still_sees(app: &App, uid: u64, id: u64) -> bool {
+    let Some(u) = app.user(uid).filter(|u| !u.banned) else { return false };
+    app.channels.read().unwrap().iter().any(|c| c.id == id && App::can_see(&u, c))
+}
+
 /// Text channels that are public and permanent. A server keeps at least
 /// one, so everyone always has somewhere to talk.
 fn open_text_channels(chans: &[Channel]) -> usize {
@@ -365,6 +371,11 @@ fn apply_opts(app: &App, c: &mut Channel, o: ChannelOpts) -> Result<(), String> 
         }
         c.expires = if t == 0 { None } else { Some(util::now_ms() + t.max(60) * 1000) };
     }
+    // A public channel keeps no member list: it would show everyone who
+    // used to be in it.
+    if !c.private {
+        c.members.clear();
+    }
     if let Some(v) = o.vanish {
         if v > MAX_TTL_SECS {
             return Err("Messages can disappear after at most 30 days.".into());
@@ -382,12 +393,25 @@ fn apply_opts(app: &App, c: &mut Channel, o: ChannelOpts) -> Result<(), String> 
     Ok(())
 }
 
-/// Deletes a channel and tells those who could see it.
-fn remove_channel(app: &App, id: u64) -> Result<(), String> {
+/// Deletes a channel and tells those who could see it. With `keep_open`,
+/// refuses to remove the last public, permanent text channel; the check
+/// and the removal happen under one lock, so two admins cannot each
+/// remove one of the last two.
+fn remove_channel(app: &App, id: u64, keep_open: bool) -> Result<(), String> {
     let who = app.audiences().remove(&id).unwrap_or_default();
+    {
+        let mut chans = app.channels.write().unwrap();
+        if !chans.iter().any(|c| c.id == id) {
+            return Ok(());
+        }
+        let rest: Vec<Channel> = chans.iter().filter(|c| c.id != id).cloned().collect();
+        if keep_open && open_text_channels(&rest) == 0 {
+            return Err("A server needs at least one public, permanent text channel.".into());
+        }
+        *chans = rest;
+    }
     let files = app.store.delete_channel(id).map_err(db)?;
     remove_uploads(app, &files);
-    app.channels.write().unwrap().retain(|c| c.id != id);
     let kicked: Vec<u64> = {
         let mut v = app.voice.lock().unwrap();
         let gone: Vec<u64> = v.iter().filter(|(_, s)| s.channel == id).map(|(u, _)| *u).collect();
@@ -407,7 +431,7 @@ pub(crate) fn sweep_channels(app: &App) {
     let chans = app.channels.read().unwrap().clone();
     for c in &chans {
         if c.expires.is_some_and(|t| t <= now) {
-            if let Err(e) = remove_channel(app, c.id) {
+            if let Err(e) = remove_channel(app, c.id, false) {
                 eprintln!("Could not remove temporary channel: {e}");
             }
             continue;
@@ -419,8 +443,10 @@ pub(crate) fn sweep_channels(app: &App) {
         match app.store.delete_messages_before(c.id, c.vanish_from, before) {
             Ok((ids, files)) => {
                 remove_uploads(app, &files);
-                for id in ids {
-                    app.send_channel(c.id, &json!({ "t": "msg_delete", "channel": c.id, "id": id }));
+                // One message for all of them: hundreds of single ones at
+                // once could overflow a slow client's queue.
+                if !ids.is_empty() {
+                    app.send_channel(c.id, &json!({ "t": "msg_delete", "channel": c.id, "ids": ids }));
                 }
             }
             Err(e) => eprintln!("Could not remove disappearing messages: {e}"),
@@ -497,6 +523,13 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             };
             // Sent files no longer count against the unsent-upload limit.
             app.uploads_done(&files);
+            // Removed from the channel while sending: take it back.
+            if !still_sees(app, me.id, channel) {
+                let _ = app.store.delete_message(channel, m.id);
+                let ids: Vec<String> = m.files.iter().map(|f| f.id.clone()).collect();
+                remove_uploads(app, &ids);
+                return Err("That channel no longer exists.".into());
+            }
             app.send_channel(channel, &json!({ "t": "msg", "m": m, "nonce": nonce }));
         }
         In::Edit { channel, id, content } => {
@@ -610,9 +643,10 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             {
                 let mut chans = app.channels.write().unwrap();
                 let mut next = chans.clone();
-                if let Some(slot) = next.iter_mut().find(|x| x.id == id) {
-                    *slot = c.clone();
-                }
+                let Some(slot) = next.iter_mut().find(|x| x.id == id) else {
+                    return Err("That channel no longer exists.".into());
+                };
+                *slot = c.clone();
                 if open_text_channels(&next) == 0 {
                     return Err("Keep at least one text channel public and permanent.".into());
                 }
@@ -624,17 +658,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
         }
         In::ChannelDelete { id } => {
             need(me, Role::Admin)?;
-            {
-                let ch = app.channels.read().unwrap();
-                if !ch.iter().any(|c| c.id == id) {
-                    return Ok(());
-                }
-                let rest: Vec<Channel> = ch.iter().filter(|c| c.id != id).cloned().collect();
-                if open_text_channels(&rest) == 0 {
-                    return Err("A server needs at least one public, permanent text channel.".into());
-                }
-            }
-            remove_channel(app, id)?;
+            remove_channel(app, id, true)?;
         }
 
         // ---- members and server settings ------------------------------------
@@ -725,6 +749,18 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 let old = v.insert(me.id, Voice { channel, conn, muted: false, deaf: false, video: false, screen: false });
                 (peers, old.filter(|o| o.conn != conn).map(|o| o.conn))
             };
+            // Access may have been taken away while joining (removed from
+            // the channel, demoted): check again now that the entry is in, so
+            // either this check or that change's clean-up sees it.
+            if !still_sees(app, me.id, channel) {
+                let mut v = app.voice.lock().unwrap();
+                if v.get(&me.id).is_some_and(|s| s.conn == conn && s.channel == channel) {
+                    v.remove(&me.id);
+                }
+                drop(v);
+                app.broadcast_voice();
+                return Err("That voice channel no longer exists.".into());
+            }
             if let Some(old_conn) = replaced {
                 app.send_conn(old_conn, &json!({ "t": "voice_moved" }));
             }

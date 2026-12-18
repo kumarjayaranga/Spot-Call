@@ -540,7 +540,8 @@ const ON = {
   msg_delete(m) {
     const cache = S.msgs.get(m.channel);
     if (!cache) return;
-    cache.list = cache.list.filter((x) => x.id !== m.id);
+    const gone = new Set(m.ids || [m.id]);
+    cache.list = cache.list.filter((x) => !gone.has(x.id));
     if (m.channel === S.cur) renderMessages(true);
   },
   history(m) {
@@ -562,7 +563,8 @@ const ON = {
     if (S.cur) renderMessages(true);
   },
   channel({ channel: c, last }) {
-    if (last != null && S.last[c.id] == null) S.last[c.id] = last;
+    // Given again after losing it: what was cached may be out of date.
+    if (last != null) { S.last[c.id] = Math.max(last, S.last[c.id] || 0); S.msgs.delete(c.id); }
     const i = S.channels.findIndex((x) => x.id === c.id);
     if (i >= 0) S.channels[i] = c; else S.channels.push(c);
     renderChannels();
@@ -1426,12 +1428,21 @@ function channelDialog(c, kind) {
     const ttl = h('select', null,
       c && c.expires ? h('option', { value: '' }, 'Keep (deleted in ' + until(c.expires) + ')') : null,
       TTL_CHOICES.map(([v, t]) => h('option', { value: v, selected: !(c && c.expires) && v === 0 }, v ? 'After ' + t : t)));
-    const vanish = h('select', null, VANISH_CHOICES.map(([v, t]) => h('option', { value: v, selected: (c ? c.vanish || 0 : 0) === v }, t)));
+    const curVanish = c ? c.vanish || 0 : 0;
+    const vChoices = VANISH_CHOICES.some(([v]) => v === curVanish) ? VANISH_CHOICES : VANISH_CHOICES.concat([[curVanish, vanishText(curVanish)]]);
+    const vanish = h('select', null, vChoices.map(([v, t]) => h('option', { value: v, selected: curVanish === v }, t)));
     const save = () => {
       if (!name.value.trim()) return name.focus();
-      const opts = { private: priv.checked, members: [...picked] };
-      if (ttl.value !== '') opts.ttl = Number(ttl.value);
-      if (kind === 'text') opts.vanish = Number(vanish.value);
+      // Only what was changed here, so a save does not undo another
+      // admin's change made while this window was open.
+      const opts = {};
+      const wasPriv = !!(c && c.private);
+      const before = new Set(c ? c.members || [] : []);
+      const sameWho = picked.size === before.size && [...picked].every((u) => before.has(u));
+      if (!c || priv.checked !== wasPriv) opts.private = priv.checked;
+      if (priv.checked && (!c || !sameWho || priv.checked !== wasPriv)) opts.members = [...picked];
+      if (ttl.value !== '' && (!c || Number(ttl.value) !== 0 || c.expires)) opts.ttl = Number(ttl.value);
+      if (kind === 'text' && (!c || Number(vanish.value) !== curVanish)) opts.vanish = Number(vanish.value);
       if (c) send(Object.assign({ t: 'channel_update', id: c.id, name: name.value, topic: topic.value }, opts));
       else send(Object.assign({ t: 'channel_create', name: name.value, kind }, opts));
       close();
