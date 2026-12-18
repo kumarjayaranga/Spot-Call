@@ -1,0 +1,589 @@
+//! Realtime side. One WebSocket per open client carries messages, presence,
+//! channel/member management and the signalling for peer-to-peer voice.
+
+use crate::store::{Message as ChatMessage, ReplyRef, Role, User};
+use crate::{util, App, Conn, Voice};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::response::Response;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const MAX_MESSAGE_CHARS: usize = 4000;
+const PAGE: usize = 50;
+const MAX_VOICE_PEERS: usize = 12;
+const MAX_CHANNELS: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum In {
+    Auth { token: String },
+    Ping,
+    Send {
+        channel: u64,
+        #[serde(default)]
+        content: String,
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        reply: Option<u64>,
+        #[serde(default)]
+        nonce: Option<String>,
+    },
+    Edit { channel: u64, id: u64, content: String },
+    Delete { channel: u64, id: u64 },
+    History {
+        channel: u64,
+        #[serde(default)]
+        before: Option<u64>,
+        rid: u64,
+    },
+    Typing { channel: u64 },
+    ChannelCreate { name: String, kind: String },
+    ChannelUpdate {
+        id: u64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        topic: Option<String>,
+    },
+    ChannelDelete { id: u64 },
+    SetRole { user: u64, role: String },
+    SetBanned { user: u64, banned: bool },
+    ServerUpdate { name: String },
+    VoiceJoin { channel: u64 },
+    VoiceLeave,
+    VoiceState { muted: bool, deaf: bool },
+    Signal { to: u64, data: Value },
+}
+
+/// Separate allowances, so voice signalling cannot starve other actions.
+struct Limits {
+    chat: Bucket,
+    other: Bucket,
+    signal: Bucket,
+}
+
+/// Simple allowance: `cap` actions, refilled over `per`.
+struct Bucket {
+    tokens: f64,
+    cap: f64,
+    per: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(cap: f64, per_secs: f64) -> Self {
+        Bucket { tokens: cap, cap, per: per_secs, last: Instant::now() }
+    }
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + dt * self.cap / self.per).min(self.cap);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub async fn handler(ws: WebSocketUpgrade, State(app): State<Arc<App>>) -> Response {
+    ws.max_message_size(128 * 1024)
+        .max_frame_size(128 * 1024)
+        .on_upgrade(move |socket| run(socket, app))
+}
+
+async fn run(socket: WebSocket, app: Arc<App>) {
+    let (mut sink, mut stream) = socket.split();
+
+    // The first frame must be the login token. It is sent inside the socket
+    // rather than in the URL so it never lands in logs or history.
+    let user = match timeout(Duration::from_secs(15), stream.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<In>(&t) {
+            Ok(In::Auth { token }) => tokio::task::block_in_place(|| app.user_from_token(&token))
+                .map(|u| (u, util::sha256_hex(&token))),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((user, session)) = user else {
+        let _ = sink.send(Message::Text(json!({ "t": "auth_failed" }).to_string())).await;
+        let _ = sink.close().await;
+        return;
+    };
+    let uid = user.id;
+
+    let (tx, mut rx) = mpsc::channel::<Arc<str>>(512);
+    let conn = app.next_conn.fetch_add(1, Ordering::Relaxed);
+    let first = {
+        let mut c = app.conns.lock().unwrap();
+        let first = !c.values().any(|x| x.user == uid);
+        c.insert(conn, Conn { user: uid, session: session.clone(), tx });
+        first
+    };
+    // A password change between the token check and the insert above
+    // would have missed this socket: check the session still exists.
+    let valid = tokio::task::block_in_place(|| app.store.session_get(&session)).ok().flatten() == Some(uid);
+    if !valid {
+        app.conns.lock().unwrap().remove(&conn);
+        let _ = sink.send(Message::Text(json!({ "t": "auth_failed" }).to_string())).await;
+        let _ = sink.close().await;
+        return;
+    }
+    if first {
+        app.send_all(&json!({ "t": "presence", "user": uid, "online": true }));
+    }
+    let hello = tokio::task::block_in_place(|| ready(&app, &user));
+    app.send_conn(conn, &hello);
+
+    // Writer: ends when the connection is removed from `conns` (which drops
+    // the only sender), for example on a ban or a full queue.
+    tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            if sink.send(Message::Text(m.to_string())).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    let mut limits = Limits {
+        chat: Bucket::new(8.0, 6.0),
+        other: Bucket::new(60.0, 10.0),
+        // Voice set-up sends many small signals (ICE candidates) to every
+        // peer at once: 400 at most, refilling 40 per second.
+        signal: Bucket::new(400.0, 10.0),
+    };
+    // Clients ping every 25 s; a silent socket is considered gone.
+    while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(75), stream.next()).await {
+        match msg {
+            Message::Text(t) => {
+                let keep = tokio::task::block_in_place(|| handle(&app, uid, conn, &t, &mut limits));
+                if !keep {
+                    break;
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    let last = {
+        let mut c = app.conns.lock().unwrap();
+        c.remove(&conn);
+        !c.values().any(|x| x.user == uid)
+    };
+    let left_voice = {
+        let mut v = app.voice.lock().unwrap();
+        if v.get(&uid).map(|s| s.conn == conn).unwrap_or(false) {
+            v.remove(&uid);
+            true
+        } else {
+            false
+        }
+    };
+    if left_voice {
+        app.broadcast_voice();
+    }
+    if last {
+        app.send_all(&json!({ "t": "presence", "user": uid, "online": false }));
+    }
+}
+
+/// Everything a client needs to draw the interface after connecting.
+fn ready(app: &App, me: &User) -> Value {
+    let users: Vec<Value> = app.users.read().unwrap().values().map(App::public_user).collect();
+    let channels = app.channels.read().unwrap().clone();
+    let mut last = HashMap::new();
+    for c in channels.iter().filter(|c| c.kind == "text") {
+        last.insert(c.id.to_string(), app.store.last_id(c.id).unwrap_or(0));
+    }
+    json!({
+        "t": "ready",
+        "me": me.id,
+        "server": { "name": *app.name.read().unwrap(), "version": crate::VERSION },
+        "users": users,
+        "online": app.online().into_iter().collect::<Vec<_>>(),
+        "channels": channels,
+        "last": last,
+        "voice": app.voice_list(),
+        "ice": app.cfg.ice,
+        "max_upload_mb": app.cfg.max_upload_mb,
+        "https_port": if app.https_on { app.cfg.https_port } else { None },
+        "port": app.cfg.port,
+        "lan_ip": util::lan_ip().map(|ip| ip.to_string()),
+        "invite": app.invite(),
+    })
+}
+
+/// Returns false when the connection should be closed.
+fn handle(app: &Arc<App>, uid: u64, conn: u64, text: &str, limits: &mut Limits) -> bool {
+    if !app.conns.lock().unwrap().contains_key(&conn) {
+        return false;
+    }
+    // Re-read the user on every message so role changes and bans apply at once.
+    let me = match app.user(uid) {
+        Some(u) if !u.banned => u,
+        _ => return false,
+    };
+    let Ok(msg) = serde_json::from_str::<In>(text) else {
+        return true;
+    };
+    if let Err(e) = act(app, &me, conn, msg, limits) {
+        app.send_conn(conn, &json!({ "t": "error", "message": e }));
+    }
+    true
+}
+
+fn db<E: std::fmt::Display>(e: E) -> String {
+    eprintln!("storage error: {e}");
+    "The server could not save that. Try again.".to_string()
+}
+
+fn need(me: &User, role: Role) -> Result<(), String> {
+    if me.role.rank() >= role.rank() {
+        Ok(())
+    } else {
+        Err("You do not have permission to do that.".to_string())
+    }
+}
+
+fn tidy(s: &str, max: usize) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+fn snippet(m: &ChatMessage) -> String {
+    if m.content.is_empty() {
+        return m.files.first().map(|f| f.name.clone()).unwrap_or_default();
+    }
+    tidy(&m.content, 140)
+}
+
+fn channel_kind(app: &App, id: u64) -> Option<String> {
+    app.channels.read().unwrap().iter().find(|c| c.id == id).map(|c| c.kind.clone())
+}
+
+fn remove_uploads(app: &App, ids: &[String]) {
+    for id in ids {
+        let _ = std::fs::remove_file(app.cfg.data_dir.join("uploads").join(id));
+    }
+}
+
+fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Result<(), String> {
+    match msg {
+        In::Send { .. } | In::Edit { .. } => {
+            if !limits.chat.take() {
+                return Err("You are sending messages too fast. Wait a moment.".into());
+            }
+        }
+        In::Signal { .. } => {
+            if !limits.signal.take() {
+                return Err("Slow down a moment.".into());
+            }
+        }
+        _ => {
+            // Tell the client, rather than drop the action without a word.
+            if !limits.other.take() {
+                return Err("Slow down a moment.".into());
+            }
+        }
+    }
+
+    match msg {
+        In::Auth { .. } => {}
+        In::Ping => app.send_conn(conn, &json!({ "t": "pong" })),
+
+        // ---- messages -------------------------------------------------------
+        In::Send { channel, content, files, reply, nonce } => {
+            let content = content.trim().to_string();
+            if content.chars().count() > MAX_MESSAGE_CHARS {
+                return Err(format!("Messages can be at most {MAX_MESSAGE_CHARS} characters."));
+            }
+            if channel_kind(app, channel).as_deref() != Some("text") {
+                return Err("That channel no longer exists.".into());
+            }
+            if files.len() > 10 {
+                return Err("A message can have at most 10 attachments.".into());
+            }
+            let mut metas = Vec::new();
+            for id in &files {
+                match app.store.file_get(id).map_err(db)? {
+                    Some(f) if f.by == me.id => metas.push(f),
+                    _ => return Err("An attachment could not be found. Upload it again.".into()),
+                }
+            }
+            if content.is_empty() && metas.is_empty() {
+                return Ok(());
+            }
+            let reply = match reply {
+                Some(rid) => app
+                    .store
+                    .get_message(channel, rid)
+                    .map_err(db)?
+                    .map(|m| ReplyRef { id: m.id, author: m.author, text: snippet(&m) }),
+                None => None,
+            };
+            let Some(m) = app
+                .store
+                .add_message(channel, me.id, content, metas, reply, util::now_ms())
+                .map_err(db)?
+            else {
+                return Err("An attachment could not be found. Upload it again.".into());
+            };
+            // Sent files no longer count against the unsent-upload limit.
+            app.uploads_done(&files);
+            app.send_all(&json!({ "t": "msg", "m": m, "nonce": nonce }));
+        }
+        In::Edit { channel, id, content } => {
+            let Some(mut m) = app.store.get_message(channel, id).map_err(db)? else {
+                return Err("That message no longer exists.".into());
+            };
+            if m.author != me.id {
+                return Err("You can only edit your own messages.".into());
+            }
+            let content = content.trim().to_string();
+            if content.chars().count() > MAX_MESSAGE_CHARS {
+                return Err(format!("Messages can be at most {MAX_MESSAGE_CHARS} characters."));
+            }
+            if content.is_empty() && m.files.is_empty() {
+                return Err("A message cannot be empty. Delete it instead.".into());
+            }
+            m.content = content;
+            m.edited = Some(util::now_ms());
+            app.store.put_message(&m).map_err(db)?;
+            app.send_all(&json!({ "t": "msg_edit", "m": m }));
+        }
+        In::Delete { channel, id } => {
+            let Some(m) = app.store.get_message(channel, id).map_err(db)? else {
+                return Ok(());
+            };
+            if m.author != me.id {
+                need(me, Role::Admin)?;
+            }
+            app.store.delete_message(channel, id).map_err(db)?;
+            let ids: Vec<String> = m.files.into_iter().map(|f| f.id).collect();
+            remove_uploads(app, &ids);
+            app.send_all(&json!({ "t": "msg_delete", "channel": channel, "id": id }));
+        }
+        In::History { channel, before, rid } => {
+            if channel_kind(app, channel).as_deref() != Some("text") {
+                return Err("That channel no longer exists.".into());
+            }
+            let messages = app.store.history(channel, before, PAGE).map_err(db)?;
+            let more = messages.len() == PAGE;
+            app.send_conn(
+                conn,
+                &json!({ "t": "history", "rid": rid, "channel": channel, "messages": messages, "more": more }),
+            );
+        }
+        In::Typing { channel } => {
+            if channel_kind(app, channel).as_deref() == Some("text") {
+                app.send_all(&json!({ "t": "typing", "channel": channel, "user": me.id }));
+            }
+        }
+
+        // ---- channels -------------------------------------------------------
+        In::ChannelCreate { name, kind } => {
+            need(me, Role::Admin)?;
+            let name = tidy(&name, 32);
+            if name.is_empty() {
+                return Err("Give the channel a name.".into());
+            }
+            if kind != "text" && kind != "voice" {
+                return Err("Unknown channel type.".into());
+            }
+            if app.channels.read().unwrap().len() >= MAX_CHANNELS {
+                return Err(format!("A server can have at most {MAX_CHANNELS} channels."));
+            }
+            let c = app.store.create_channel(&name, &kind).map_err(db)?;
+            app.channels.write().unwrap().push(c.clone());
+            app.send_all(&json!({ "t": "channel", "channel": c }));
+        }
+        In::ChannelUpdate { id, name, topic } => {
+            need(me, Role::Admin)?;
+            let Some(mut c) = app.channels.read().unwrap().iter().find(|c| c.id == id).cloned() else {
+                return Err("That channel no longer exists.".into());
+            };
+            if let Some(n) = name {
+                let n = tidy(&n, 32);
+                if n.is_empty() {
+                    return Err("Give the channel a name.".into());
+                }
+                c.name = n;
+            }
+            if let Some(t) = topic {
+                c.topic = tidy(&t, 200);
+            }
+            app.store.put_channel(&c).map_err(db)?;
+            if let Some(slot) = app.channels.write().unwrap().iter_mut().find(|x| x.id == id) {
+                *slot = c.clone();
+            }
+            app.send_all(&json!({ "t": "channel", "channel": c }));
+        }
+        In::ChannelDelete { id } => {
+            need(me, Role::Admin)?;
+            {
+                let ch = app.channels.read().unwrap();
+                let Some(c) = ch.iter().find(|c| c.id == id) else {
+                    return Ok(());
+                };
+                if c.kind == "text" && ch.iter().filter(|c| c.kind == "text").count() <= 1 {
+                    return Err("A server needs at least one text channel.".into());
+                }
+            }
+            let files = app.store.delete_channel(id).map_err(db)?;
+            remove_uploads(app, &files);
+            app.channels.write().unwrap().retain(|c| c.id != id);
+            let had_voice = {
+                let mut v = app.voice.lock().unwrap();
+                let before = v.len();
+                v.retain(|_, s| s.channel != id);
+                v.len() != before
+            };
+            app.send_all(&json!({ "t": "channel_delete", "id": id }));
+            if had_voice {
+                app.broadcast_voice();
+            }
+        }
+
+        // ---- members and server settings ------------------------------------
+        In::SetRole { user, role } => {
+            need(me, Role::Owner)?;
+            let role = match role.as_str() {
+                "admin" => Role::Admin,
+                "member" => Role::Member,
+                _ => return Err("Unknown role.".into()),
+            };
+            // Read, change and save under the write lock, so a concurrent
+            // change (such as a new password) is not overwritten.
+            let target = {
+                let mut users = app.users.write().unwrap();
+                let Some(cur) = users.get_mut(&user) else {
+                    return Err("That member no longer exists.".into());
+                };
+                if cur.role == Role::Owner {
+                    return Err("The owner's role cannot be changed.".into());
+                }
+                let mut next = cur.clone();
+                next.role = role;
+                app.store.put_user(&next).map_err(db)?;
+                *cur = next.clone();
+                next
+            };
+            app.send_all(&json!({ "t": "user", "user": App::public_user(&target) }));
+        }
+        In::SetBanned { user, banned } => {
+            need(me, Role::Admin)?;
+            // Same as SetRole: change the current record under the lock.
+            let target = {
+                let mut users = app.users.write().unwrap();
+                let Some(cur) = users.get_mut(&user) else {
+                    return Err("That member no longer exists.".into());
+                };
+                if cur.role.rank() >= me.role.rank() {
+                    return Err("You can only ban members below your own role.".into());
+                }
+                let mut next = cur.clone();
+                next.banned = banned;
+                app.store.put_user(&next).map_err(db)?;
+                *cur = next.clone();
+                next
+            };
+            if banned {
+                app.store.sessions_del_user(target.id, None).map_err(db)?;
+                app.drop_user(target.id);
+            }
+            app.send_all(&json!({ "t": "user", "user": App::public_user(&target) }));
+        }
+        In::ServerUpdate { name } => {
+            need(me, Role::Owner)?;
+            let name = tidy(&name, 40);
+            if name.is_empty() {
+                return Err("Give the server a name.".into());
+            }
+            app.store.meta_set("name", &name).map_err(db)?;
+            *app.name.write().unwrap() = name.clone();
+            app.send_all(&json!({ "t": "server", "name": name }));
+        }
+
+        // ---- voice ----------------------------------------------------------
+        // Audio travels directly between the people in a voice channel
+        // (WebRTC). The server only introduces them to each other.
+        In::VoiceJoin { channel } => {
+            if channel_kind(app, channel).as_deref() != Some("voice") {
+                return Err("That voice channel no longer exists.".into());
+            }
+            let (peers, replaced) = {
+                let mut v = app.voice.lock().unwrap();
+                let peers: Vec<u64> = v
+                    .iter()
+                    .filter(|(u, s)| s.channel == channel && **u != me.id)
+                    .map(|(u, _)| *u)
+                    .collect();
+                if peers.len() >= MAX_VOICE_PEERS {
+                    return Err("That voice channel is full.".into());
+                }
+                let old = v.insert(me.id, Voice { channel, conn, muted: false, deaf: false });
+                (peers, old.filter(|o| o.conn != conn).map(|o| o.conn))
+            };
+            if let Some(old_conn) = replaced {
+                app.send_conn(old_conn, &json!({ "t": "voice_moved" }));
+            }
+            app.send_conn(conn, &json!({ "t": "voice_joined", "channel": channel, "peers": peers }));
+            app.broadcast_voice();
+        }
+        In::VoiceLeave => {
+            let left = {
+                let mut v = app.voice.lock().unwrap();
+                if v.get(&me.id).map(|s| s.conn == conn).unwrap_or(false) {
+                    v.remove(&me.id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if left {
+                app.broadcast_voice();
+            }
+        }
+        In::VoiceState { muted, deaf } => {
+            let changed = {
+                let mut v = app.voice.lock().unwrap();
+                match v.get_mut(&me.id) {
+                    Some(s) if s.conn == conn => {
+                        s.muted = muted;
+                        s.deaf = deaf;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                app.broadcast_voice();
+            }
+        }
+        In::Signal { to, data } => {
+            let target = {
+                let v = app.voice.lock().unwrap();
+                match (v.get(&me.id), v.get(&to)) {
+                    (Some(a), Some(b)) if a.conn == conn && a.channel == b.channel => Some(b.conn),
+                    _ => None,
+                }
+            };
+            if let Some(target) = target {
+                app.send_conn(target, &json!({ "t": "signal", "from": me.id, "data": data }));
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,1170 @@
+//! Spot desktop program.
+//!
+//! One .exe with its own window and a tray icon. It can:
+//!   - install itself (copy to the user's Programs folder + shortcuts),
+//!   - host a server on this PC (the same server as `spot-server`),
+//!   - join someone else's server.
+//!
+//! The interface is drawn by the system web view (WebView2 on Windows).
+//! While hosting, closing the window destroys the web view and leaves only
+//! the small server running in the tray.
+//!
+//! Options:  --data <folder>   where server data and settings live
+//!           --host            start hosting straight away
+//!           --join <address>  open that server straight away
+//!           --install         install without showing the window
+//!           --migrate-from <folder>  (used by Install) copy that data
+//!                             folder into a new install's data folder
+//!           --wait-port <port>  (used by Install) wait until the copy
+//!                             listening on that wake port has quit
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use ma_core::internet::{self, Dialer};
+use ma_core::{App, Config};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use wry::http::{header::CONTENT_TYPE, Request, Response};
+use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
+
+/// The program's name: install folder, window, tray and shortcuts.
+const APP_NAME: &str = "Spot";
+const TITLE: &str = "Spot";
+const EXE_NAME: &str = "Spot.exe";
+/// Earlier names of the program file and of its install folder. An old
+/// install's data is carried over and its program file and shortcuts removed.
+const OLD_EXE_NAMES: [&str; 2] = ["Mawa Ahenawada.exe", "MA Servers.exe"];
+const LEGACY_DIR: &str = "MA Servers";
+const LAUNCHER: &str = include_str!("../../web/launcher.html");
+const WORDMARK: &[u8] = include_bytes!("../../assets/wordmark.png");
+/// Title bar with close, minimise and zoom buttons, drawn inside the page.
+const CHROME: &str = include_str!("chrome.js");
+const ICON32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon32.rgba"));
+const ICON64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon64.rgba"));
+
+/// The launcher is served from memory through a private scheme. WebView2
+/// shows such pages under http://<scheme>.localhost/.
+const HOME_FIRST: &str = "ma://localhost/";
+#[cfg(windows)]
+const HOME: &str = "http://ma.localhost/";
+#[cfg(not(windows))]
+const HOME: &str = "ma://localhost/";
+
+fn is_launcher(url: &str) -> bool {
+    url.starts_with("http://ma.localhost/") || url.starts_with("ma://localhost")
+}
+
+enum Ev {
+    Ipc { uri: String, body: String },
+    Menu(String),
+    Show,
+    Hosted(Result<Arc<App>, String>),
+    /// Internet joining finished connecting (or gave up waiting).
+    Online(bool),
+    Joined(Result<Joined, String>),
+    Installed(Result<PathBuf, String>),
+    /// A page finished loading in the window.
+    Loaded,
+    /// A joined server was given a new local port: save it.
+    PortsChanged,
+}
+
+struct Joined {
+    addr: String,
+    name: String,
+    url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Recent {
+    addr: String,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Settings {
+    recent: Vec<Recent>,
+    autohost: bool,
+    port: u16,
+    /// Hosting for the local network only, with no invite code.
+    lan_only: bool,
+    /// The local port each joined server (invite code or address) is shown
+    /// on. Sign-ins are stored per port, so a port is never given to a
+    /// different server, and entries are never removed.
+    ports: HashMap<String, u16>,
+}
+
+impl Settings {
+    fn load(path: &Path) -> Self {
+        let mut s: Settings = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        s.rename_old_codes();
+        s
+    }
+    /// Invite codes saved before the rename start with "ma-". The same
+    /// server keeps its port (and with it the sign-in stored there), and
+    /// shows once in Recent.
+    fn rename_old_codes(&mut self) {
+        let renamed = |a: &str| match a.strip_prefix("ma-") {
+            Some(hex) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Some(format!("spot-{hex}")),
+            _ => None,
+        };
+        let old: Vec<(String, u16)> = self.ports.iter().filter(|(k, _)| k.starts_with("ma-")).map(|(k, v)| (k.clone(), *v)).collect();
+        for (k, port) in old {
+            if let Some(new) = renamed(&k) {
+                self.ports.remove(&k);
+                self.ports.insert(new, port);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for r in &mut self.recent {
+            if let Some(new) = renamed(&r.addr) {
+                r.addr = new;
+            }
+        }
+        self.recent.retain(|r| seen.insert(r.addr.clone()));
+    }
+    fn save(&self, path: &Path) {
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(path, b);
+        }
+    }
+    fn port(&self) -> u16 {
+        if self.port == 0 {
+            7777
+        } else {
+            self.port
+        }
+    }
+}
+
+/// What the web view callbacks need to know. They run outside `Shell`.
+#[derive(Default)]
+struct Shared {
+    /// Address of the page currently shown: set only once a page has
+    /// finished loading, and empty while a navigation is under way. A page
+    /// can start (and cancel) a navigation to any allowed address, so the
+    /// target of a navigation must never count as the page shown.
+    current: String,
+    /// Places the window may navigate to. Anything else opens in the
+    /// user's normal browser instead.
+    allowed: Vec<String>,
+    /// The server hosted by this program. Only it gets the microphone
+    /// without a prompt; other servers make the web view ask first.
+    trusted: Option<String>,
+}
+
+struct Shell {
+    data: PathBuf,
+    settings: Settings,
+    rt: tokio::runtime::Runtime,
+    proxy: EventLoopProxy<Ev>,
+    ctx: WebContext,
+    // The web view must be dropped before its window: keep this order.
+    win: Option<(WebView, Window)>,
+    tray: Option<TrayIcon>,
+    host: Option<Arc<App>>,
+    busy: Option<&'static str>,
+    error: Option<String>,
+    shared: Arc<Mutex<Shared>>,
+    relays: Arc<Mutex<HashMap<String, u16>>>,
+    /// The remembered ports (`Settings::ports`), shared with joining tasks.
+    ports: Arc<Mutex<HashMap<String, u16>>>,
+    dialer: Arc<Dialer>,
+    /// None while internet joining is still connecting.
+    online: Option<bool>,
+    /// Where this copy listens for "show your window" (see `listen_for_wake`).
+    wake_port: Option<u16>,
+}
+
+impl Shell {
+    fn settings_path(&self) -> PathBuf {
+        self.data.join("desktop.json")
+    }
+
+    /// The only place desktop.json is written. Joining tasks add ports to
+    /// the shared map, so it is copied in first.
+    fn save_settings(&mut self) {
+        self.settings.ports = self.ports.lock().unwrap().clone();
+        self.settings.save(&self.settings_path());
+    }
+
+    /// The program has no console, so problems go to a small log file.
+    fn log(&self, line: &str) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.data.join("desktop.log")) {
+            let _ = writeln!(f, "{} {line}", ma_core::util::now_ms());
+        }
+    }
+
+    fn at_launcher(&self) -> bool {
+        is_launcher(&self.shared.lock().unwrap().current)
+    }
+
+    fn create_window(&mut self, target: &EventLoopWindowTarget<Ev>, url: &str) -> Result<(), String> {
+        let window = WindowBuilder::new()
+            .with_title(TITLE)
+            .with_inner_size(LogicalSize::new(980.0, 640.0))
+            .with_min_inner_size(LogicalSize::new(440.0, 520.0))
+            // No operating-system frame: the page draws its own title bar.
+            .with_decorations(false)
+            .with_window_icon(Icon::from_rgba(ICON64.to_vec(), 64, 64).ok());
+        #[cfg(windows)]
+        let window = {
+            use tao::platform::windows::WindowBuilderExtWindows;
+            window.with_undecorated_shadow(true)
+        };
+        let window = window
+            .build(target)
+            .map_err(|e| e.to_string())?;
+
+        let proxy = self.proxy.clone();
+        let loaded_proxy = self.proxy.clone();
+        let nav = self.shared.clone();
+        let loaded = self.shared.clone();
+        let perm = self.shared.clone();
+        let first = if is_launcher(url) { HOME_FIRST } else { url };
+        // Nothing is shown until the first page has loaded.
+        self.shared.lock().unwrap().current.clear();
+        // A context remembers the private scheme it served, so every new
+        // window gets a fresh one (same folder: sign-ins are kept).
+        self.ctx = WebContext::new(Some(self.data.join("webview")));
+
+        let webview = WebViewBuilder::new_with_web_context(&mut self.ctx)
+            .with_custom_protocol("ma".into(), |_id, req| {
+                let (mime, body): (&str, &'static [u8]) = if req.uri().path() == "/wordmark.png" {
+                    ("image/png", WORDMARK)
+                } else {
+                    ("text/html; charset=utf-8", LAUNCHER.as_bytes())
+                };
+                Response::builder().header(CONTENT_TYPE, mime).body(Cow::Borrowed(body)).expect("static response")
+            })
+            .with_url(first)
+            .with_initialization_script(CHROME)
+            .with_background_color((17, 17, 19, 255))
+            .with_devtools(cfg!(debug_assertions))
+            .with_ipc_handler(move |req: Request<String>| {
+                let _ = proxy.send_event(Ev::Ipc { uri: req.uri().to_string(), body: req.body().clone() });
+            })
+            .with_navigation_handler(move |url: String| {
+                let mut s = nav.lock().unwrap();
+                let ok = is_launcher(&url) || url == "about:blank" || s.allowed.iter().any(|o| url.starts_with(o.as_str()));
+                if ok {
+                    // Only the start of a navigation: the old page is still
+                    // shown and may yet cancel it. Trust nothing until the
+                    // page-load handler below reports what actually loaded.
+                    s.current.clear();
+                } else {
+                    drop(s);
+                    open_external(&url);
+                }
+                ok
+            })
+            .with_on_page_load_handler(move |event, url| {
+                // wry reports the web view's committed document address
+                // here (WebView2: Source() on NavigationCompleted).
+                if let PageLoadEvent::Finished = event {
+                    loaded.lock().unwrap().current = url;
+                    // The start screen asks for its state while still
+                    // loading, before it counts as shown: send it now.
+                    let _ = loaded_proxy.send_event(Ev::Loaded);
+                }
+            })
+            .with_new_window_req_handler(|url, _features| {
+                // Links in messages open in the user's own browser.
+                open_external(&url);
+                NewWindowResponse::Deny
+            })
+            .with_permission_handler(move |kind| {
+                let s = perm.lock().unwrap();
+                let own = s.trusted.as_deref().map(|t| s.current.starts_with(t)).unwrap_or(false);
+                match kind {
+                    PermissionKind::Microphone | PermissionKind::Notifications if own => PermissionResponse::Allow,
+                    _ => PermissionResponse::Default,
+                }
+            })
+            .build(&window)
+            .map_err(|e| e.to_string())?;
+
+        self.win = Some((webview, window));
+        Ok(())
+    }
+
+    /// Bring the window to the front, creating it if it was closed to the tray.
+    fn show(&mut self, target: &EventLoopWindowTarget<Ev>) {
+        if let Some((_, window)) = &self.win {
+            window.set_minimized(false);
+            window.set_visible(true);
+            window.set_focus();
+            return;
+        }
+        let url = match &self.host {
+            Some(app) => format!("{}/", app.local_url()),
+            None => HOME.to_string(),
+        };
+        if let Err(e) = self.create_window(target, &url) {
+            self.log(&format!("could not open the window: {e}"));
+        }
+    }
+
+    fn navigate(&mut self, url: &str) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if !is_launcher(url) && !s.allowed.iter().any(|o| o == url) {
+                s.allowed.push(url.to_string());
+            }
+            // The old page stays until the new one loads (see `Shared::current`).
+            s.current.clear();
+        }
+        if let Some((webview, _)) = &self.win {
+            let _ = webview.load_url(url);
+        }
+    }
+
+    /// Send the launcher page what it should display.
+    fn push_state(&self) {
+        if !self.at_launcher() {
+            return;
+        }
+        let state = json!({
+            "version": ma_core::VERSION,
+            "installed": is_installed(),
+            "hosting": self.host.is_some(),
+            "port": self.settings.port(),
+            "lan": self.host.as_ref().and_then(|a| a.lan_url()),
+            "invite": self.host.as_ref().and_then(|a| a.invite()),
+            "online": self.online,
+            "internet": !self.settings.lan_only,
+            "recent": self.settings.recent,
+            "autohost": self.settings.autohost,
+            "busy": self.busy,
+            "error": self.error,
+        });
+        if let Some((webview, _)) = &self.win {
+            let _ = webview.evaluate_script(&format!("window.maState && window.maState({state})"));
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.busy = None;
+        self.error = Some(message);
+        self.push_state();
+    }
+
+    fn start_host(&mut self) {
+        if let Some(app) = &self.host {
+            let url = format!("{}/", app.local_url());
+            return self.navigate(&url);
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some("host");
+        self.error = None;
+        self.push_state();
+        let cfg = Config {
+            port: self.settings.port(),
+            data_dir: self.data.clone(),
+            internet: !self.settings.lan_only,
+            ..Config::default()
+        };
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let result = ma_core::start(cfg).await.map_err(|e| e.to_string());
+            let app = result.as_ref().ok().cloned();
+            let _ = proxy.send_event(Ev::Hosted(result));
+            if let Some(host) = app.as_ref().and_then(|a| a.internet.as_ref()) {
+                let ok = host.wait_online(Duration::from_secs(30)).await;
+                let _ = proxy.send_event(Ev::Online(ok));
+                if !ok {
+                    // Say "not ready" for now, but keep waiting: the network
+                    // may come up later (Wi-Fi joined, relay reachable again).
+                    host.online().await;
+                    let _ = proxy.send_event(Ev::Online(true));
+                }
+            }
+        });
+    }
+
+    fn start_join(&mut self, input: &str) {
+        if self.busy.is_some() {
+            return;
+        }
+        let target = match parse_addr(input) {
+            Ok(v) => v,
+            Err(e) => return self.fail(e),
+        };
+        self.busy = Some("join");
+        self.error = None;
+        self.push_state();
+        let relays = self.relays.clone();
+        let ports = self.ports.clone();
+        let dialer = self.dialer.clone();
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let result = join(target, relays, ports, dialer, proxy.clone()).await;
+            let _ = proxy.send_event(Ev::Joined(result));
+        });
+    }
+
+    fn start_install(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some("install");
+        self.error = None;
+        self.push_state();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Ev::Installed(install()));
+        });
+    }
+
+    /// Close the window. Returns true when the whole program should end.
+    fn close_window(&mut self) -> bool {
+        if self.host.is_none() {
+            return true;
+        }
+        // Keep serving from the tray; dropping the window also ends the
+        // web view and returns its memory.
+        self.win = None;
+        self.shared.lock().unwrap().current.clear();
+        false
+    }
+
+    /// Title bar buttons, moving and resizing. Any page may ask for these.
+    fn window_command(&mut self, cmd: &str) -> bool {
+        if cmd == "close" {
+            return self.close_window();
+        }
+        let Some((_, window)) = &self.win else { return false };
+        match cmd {
+            "min" => window.set_minimized(true),
+            "max" => window.set_maximized(!window.is_maximized()),
+            "drag" => {
+                let _ = window.drag_window();
+            }
+            _ => {
+                let dir = match cmd.strip_prefix("resize:") {
+                    Some("North") => ResizeDirection::North,
+                    Some("South") => ResizeDirection::South,
+                    Some("East") => ResizeDirection::East,
+                    Some("West") => ResizeDirection::West,
+                    Some("NorthEast") => ResizeDirection::NorthEast,
+                    Some("NorthWest") => ResizeDirection::NorthWest,
+                    Some("SouthEast") => ResizeDirection::SouthEast,
+                    Some("SouthWest") => ResizeDirection::SouthWest,
+                    _ => return false,
+                };
+                if !window.is_maximized() {
+                    let _ = window.drag_resize_window(dir);
+                }
+            }
+        }
+        false
+    }
+
+    fn on_ipc(&mut self, uri: &str, body: &str) {
+        // Any page may ask to go back to the start screen.
+        if body == "home" {
+            self.busy = None;
+            self.error = None;
+            return self.navigate(HOME);
+        }
+        // Everything else is only accepted from the built-in start screen,
+        // never from a page served by a server.
+        if !is_launcher(uri) {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(body) else { return };
+        match v["cmd"].as_str().unwrap_or("") {
+            "boot" => self.push_state(),
+            "host" | "open" => self.start_host(),
+            "join" => self.start_join(v["addr"].as_str().unwrap_or("")),
+            "install" => self.start_install(),
+            "forget" => {
+                let addr = v["addr"].as_str().unwrap_or("");
+                self.settings.recent.retain(|r| r.addr != addr);
+                self.save_settings();
+                self.push_state();
+            }
+            "internet" => {
+                self.settings.lan_only = !v["on"].as_bool().unwrap_or(true);
+                self.save_settings();
+            }
+            "autohost" => {
+                self.settings.autohost = v["on"].as_bool().unwrap_or(false);
+                self.save_settings();
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- joining ----------------------------------------------------------------
+
+/// Where a server is: an invite code (any network) or a plain address on
+/// the local network.
+enum Target {
+    Invite(internet::InviteId),
+    Http(String),
+}
+
+/// Accepts an invite code ("spot-3f9a…"), "192.168.1.50", "192.168.1.50:7777"
+/// or "http://host:7777/#join".
+fn parse_addr(input: &str) -> Result<Target, String> {
+    let s = input.trim();
+    if let Some(id) = internet::parse_code(s) {
+        return Ok(Target::Invite(id));
+    }
+    let lower = s.to_ascii_lowercase();
+    // Only a cut-off code; "spot-laptop" is a fine computer name.
+    if let Some(rest) = lower.strip_prefix("spot-").or_else(|| lower.strip_prefix("ma-")) {
+        if !rest.is_empty() && rest.len() < 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("That invite code is not complete. Copy the whole code: \"spot-\" followed by 64 letters and digits.".into());
+        }
+    }
+    // An https address would be saved and opened without checking that it
+    // is a Spot server at all. The local relay already gives a secure page.
+    if lower.starts_with("https://") {
+        return Err("Use the invite code, or the http:// address shown on the host's screen.".into());
+    }
+    let rest = if lower.starts_with("http://") { &s[7..] } else { s };
+    let hostport = rest.split(['/', '#', '?']).next().unwrap_or("");
+    let valid = !hostport.is_empty()
+        && hostport.len() <= 120
+        && hostport.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
+        && hostport.matches(':').count() <= 1;
+    if !valid {
+        return Err("That does not look like an invite code or a server address.".into());
+    }
+    if hostport.contains(':') {
+        Ok(Target::Http(hostport.to_string()))
+    } else {
+        Ok(Target::Http(format!("{hostport}:7777")))
+    }
+}
+
+/// Ask the address whether it is an MA server and what it is called.
+async fn probe(hostport: &str, shown: &str) -> Result<String, String> {
+    let unreachable = || format!("Could not reach a server at {shown}. Check it, and that the host has Spot running.");
+    let work = async {
+        let mut s = tokio::net::TcpStream::connect(hostport).await.ok()?;
+        let req = format!("GET /api/info HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.ok()?;
+        let mut buf = Vec::new();
+        s.take(16 * 1024).read_to_end(&mut buf).await.ok()?;
+        Some(buf)
+    };
+    let buf = tokio::time::timeout(Duration::from_secs(20), work)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unreachable)?;
+    let text = String::from_utf8_lossy(&buf);
+    let info = text
+        .find('{')
+        .zip(text.rfind('}'))
+        .and_then(|(a, b)| serde_json::from_str::<Value>(text.get(a..=b)?).ok())
+        .filter(|v| v["app"] == "ma-servers")
+        .ok_or_else(|| format!("{shown} answered, but it is not a Spot server."))?;
+    Ok(info["name"].as_str().unwrap_or("Spot").chars().take(60).collect())
+}
+
+/// The first port tried for a server: derived from its code or address.
+fn relay_base(key: &str) -> u16 {
+    let hash = key.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    20000 + (hash % 20000) as u16
+}
+
+/// Servers are shown through a small relay on this PC. A page on
+/// 127.0.0.1 counts as secure, so the microphone works for voice even
+/// though the host has no certificate.
+///
+/// Sign-ins are kept per page address, so each server keeps its own port
+/// for good (`Settings::ports`): a port once used by one server is never
+/// handed to another, which would let that server read the sign-in. A new
+/// server starts looking at `relay_base`.
+/// Returns true as the last value when a new port was remembered.
+fn relay_listener(
+    key: &str,
+    relays: &Mutex<HashMap<String, u16>>,
+    ports: &Mutex<HashMap<String, u16>>,
+) -> Result<(u16, tokio::net::TcpListener, bool), String> {
+    let bind = |port: u16| -> std::io::Result<tokio::net::TcpListener> {
+        // Bound without awaiting, so the lock below is never held across an await.
+        let l = std::net::TcpListener::bind(("127.0.0.1", port))?;
+        l.set_nonblocking(true)?;
+        tokio::net::TcpListener::from_std(l)
+    };
+    let mut ports = ports.lock().unwrap();
+    let (port, listener, new) = match ports.get(key) {
+        Some(&port) => {
+            let listener = bind(port).map_err(|_| format!("Port {port} is busy. Close the program using it and try again."))?;
+            (port, listener, false)
+        }
+        None => {
+            let base = relay_base(key);
+            let taken: HashSet<u16> = ports.values().copied().collect();
+            let (port, listener) = (base..base + 50)
+                .filter(|p| !taken.contains(p))
+                .find_map(|p| bind(p).ok().map(|l| (p, l)))
+                .ok_or("Could not open a local port to connect through.")?;
+            ports.insert(key.to_string(), port);
+            (port, listener, true)
+        }
+    };
+    relays.lock().unwrap().insert(key.to_string(), port);
+    Ok((port, listener, new))
+}
+
+async fn join(
+    target: Target,
+    relays: Arc<Mutex<HashMap<String, u16>>>,
+    ports: Arc<Mutex<HashMap<String, u16>>>,
+    dialer: Arc<Dialer>,
+    proxy: EventLoopProxy<Ev>,
+) -> Result<Joined, String> {
+    let (key, shown) = match &target {
+        Target::Http(hostport) => (hostport.clone(), hostport.clone()),
+        Target::Invite(id) => (internet::code_of(*id), "that invite code".to_string()),
+    };
+    if let Target::Invite(id) = &target {
+        dialer.check(*id).await.map_err(|e| e.to_string())?;
+    }
+    let existing = relays.lock().unwrap().get(&key).copied();
+    let port = match existing {
+        Some(port) => port,
+        None => {
+            let (port, listener, new) = relay_listener(&key, &relays, &ports)?;
+            if new {
+                // Saved at once, even if this join fails below.
+                let _ = proxy.send_event(Ev::PortsChanged);
+            }
+            match target {
+                Target::Invite(id) => {
+                    tokio::spawn(dialer.forward(id, listener));
+                }
+                Target::Http(hostport) => {
+                    tokio::spawn(async move {
+                        loop {
+                            // An accept error is temporary: keep the relay
+                            // alive, since its port stays reserved for it.
+                            let Ok((mut inbound, _)) = listener.accept().await else {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            };
+                            let hostport = hostport.clone();
+                            tokio::spawn(async move {
+                                if let Ok(mut outbound) = tokio::net::TcpStream::connect(&hostport).await {
+                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            port
+        }
+    };
+    let name = probe(&format!("127.0.0.1:{port}"), &shown).await?;
+    Ok(Joined { addr: key, name, url: format!("http://127.0.0.1:{port}/") })
+}
+
+fn open_external(url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+// ---- install ------------------------------------------------------------------
+
+fn install_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("MA_INSTALL_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join(APP_NAME))
+}
+
+/// Where the program was installed under its old name, if anywhere.
+fn legacy_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("MA_LEGACY_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    if std::env::var_os("MA_INSTALL_DIR").is_some() {
+        return None;
+    }
+    let d = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join(LEGACY_DIR);
+    d.is_dir().then_some(d)
+}
+
+/// The data to carry into a new install: an old install's server (the
+/// one friends know) wins over the data of the copy doing the installing.
+fn migration_source(current: &Path) -> PathBuf {
+    let fresh = install_dir().is_some_and(|d| !d.join("data").exists());
+    match legacy_dir().map(|d| d.join("data")) {
+        Some(old) if fresh && old.is_dir() => old,
+        _ => current.to_path_buf(),
+    }
+}
+
+/// True when this .exe is the installed copy (or installing does not apply):
+/// it is in the install folder under the program's name, new or old.
+fn is_installed() -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let Ok(me) = std::env::current_exe() else { return false };
+    let named = me
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .is_some_and(|n| n.eq_ignore_ascii_case(EXE_NAME) || OLD_EXE_NAMES.iter().any(|o| n.eq_ignore_ascii_case(o)));
+    let here = me.parent().map(Path::to_path_buf);
+    match (here.and_then(|p| p.canonicalize().ok()), install_dir().and_then(|p| p.canonicalize().ok())) {
+        (Some(a), Some(b)) => named && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+const UNINSTALL_CMD: &str = include_str!("uninstall.cmd");
+
+/// Copy this .exe into the user's Programs folder and add Desktop and
+/// Start Menu shortcuts. Needs no administrator rights. The data folder is
+/// copied afterwards by the installed copy itself (see `migrate`).
+#[cfg(windows)]
+fn install() -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    let running = "Spot (or MA Servers) is already running from its install folder. \
+        Quit it from the tray icon (right-click, Quit), then click Install again.";
+    let dir = install_dir().ok_or("Could not find your user folder.")?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target = dir.join(EXE_NAME);
+    let same_file = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let is_me = same_file(&me, &target);
+    // A running installed copy keeps its program file locked, and starting
+    // the new one next to it would only wake the old one.
+    if !is_me && wake_port(&dir.join("data")).is_some_and(answers) {
+        return Err(running.into());
+    }
+    let legacy = legacy_dir();
+    if legacy.as_ref().is_some_and(|d| wake_port(&d.join("data")).is_some_and(answers)) {
+        return Err(running.into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    if !is_me {
+        std::fs::copy(&me, &target).map_err(|e| match e.raw_os_error() {
+            // Access denied or sharing violation: the file is in use.
+            Some(5) | Some(32) => running.to_string(),
+            _ => format!("Could not copy the program. ({e})"),
+        })?;
+    }
+    // Batch files want Windows line endings, whatever the source file has.
+    let uninstall = UNINSTALL_CMD.replace("\r\n", "\n").replace('\n', "\r\n");
+    let _ = std::fs::write(dir.join("Uninstall.cmd"), uninstall);
+
+    // Paths are handed over as environment variables, never pasted into
+    // the script text. Shortcuts under the old name are replaced.
+    let script = "$ErrorActionPreference='Stop'; $s=New-Object -ComObject WScript.Shell; \
+        $dirs=if($env:MA_SHORTCUT_DIR){@($env:MA_SHORTCUT_DIR)}else{@([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('Programs'))}; \
+        foreach($d in $dirs){ foreach($o in @('Mawa Ahenawada.lnk','MA Servers.lnk')){ Remove-Item -LiteralPath (Join-Path $d $o) -ErrorAction SilentlyContinue }; \
+        $l=$s.CreateShortcut((Join-Path $d 'Spot.lnk')); $l.TargetPath=$env:MA_EXE; \
+        $l.WorkingDirectory=$env:MA_DIR; $l.IconLocation=$env:MA_EXE+',0'; \
+        $l.Description='Spot: host or join a community'; $l.Save() }";
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MA_EXE", &target)
+        .env("MA_DIR", &dir)
+        .creation_flags(0x0800_0000) // no console window
+        .status()
+        .map_err(|e| format!("The program was copied, but shortcuts could not be created: {e}"))?;
+    if !status.success() {
+        return Err("The program was copied, but the shortcuts could not be created.".into());
+    }
+    // The program file under its old names, here and in the old install
+    // folder (whose data is kept, as a backup). Windows refuses to delete a
+    // running program file, and then it is simply left.
+    for folder in std::iter::once(dir.clone()).chain(legacy) {
+        for name in OLD_EXE_NAMES {
+            let old = folder.join(name);
+            if !same_file(&me, &old) {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+        if folder != dir {
+            let _ = std::fs::remove_file(folder.join("Uninstall.cmd"));
+        }
+    }
+    Ok(target)
+}
+
+#[cfg(not(windows))]
+fn install() -> Result<PathBuf, String> {
+    Err("Installing is only needed on Windows.".into())
+}
+
+// ---- one copy at a time -------------------------------------------------------
+
+/// The wake port last written into a data folder (see `listen_for_wake`).
+fn wake_port(data: &Path) -> Option<u16> {
+    std::fs::read_to_string(data.join("desktop.port")).ok()?.trim().parse().ok()
+}
+
+/// True while something listens on that local port.
+fn answers(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+}
+
+/// If Spot is already running with this data folder (for example
+/// in the tray), ask that copy to show its window instead of starting twice.
+fn wake_existing(data: &Path) -> bool {
+    let Some(port) = wake_port(data) else { return false };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else { return false };
+    let _ = c.set_read_timeout(Some(Duration::from_millis(800)));
+    if c.write_all(b"ma-show\n").is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    BufReader::new(c).read_line(&mut line).is_ok() && line.trim() == "ma-ok"
+}
+
+/// Returns the port, which Install also uses to tell when this copy has quit.
+fn listen_for_wake(data: &Path, proxy: EventLoopProxy<Ev>) -> Option<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let _ = std::fs::write(data.join("desktop.port"), port.to_string());
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(800)));
+            let mut line = String::new();
+            let mut reader = BufReader::new(conn);
+            if reader.read_line(&mut line).is_ok() && line.trim() == "ma-show" {
+                let _ = reader.get_mut().write_all(b"ma-ok\n");
+                let _ = proxy.send_event(Ev::Show);
+            }
+        }
+    });
+    Some(port)
+}
+
+// ---- moving the data on install -------------------------------------------------
+
+/// Wait (at most 15 s) until the copy that started this one has quit, so
+/// its files are closed and its server port is free.
+fn wait_for_exit(port: u16) {
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < until && answers(port) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// After Install: bring the data of the copy that installed this one into
+/// this copy's data folder. A folder that already exists is never merged
+/// into or overwritten; it is used as it is.
+fn migrate(from: &Path, to: &Path) {
+    if to.exists() || !from.is_dir() {
+        return;
+    }
+    // Never copy a folder into itself (only possible with unusual --data).
+    if let (Ok(f), Some(Ok(p))) = (from.canonicalize(), to.parent().map(Path::canonicalize)) {
+        if p.starts_with(&f) {
+            return;
+        }
+    }
+    let Some(name) = to.file_name() else { return };
+    // Copy beside the target and rename at the end, so an interrupted copy
+    // never leaves a half-filled data folder that would then be kept.
+    let staging = to.with_file_name(format!("{}.copying", name.to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let mut failed = Vec::new();
+    // One time budget for files still locked, however many there are.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    copy_tree(from, &staging, true, deadline, &mut failed);
+    // A virus scanner may briefly hold the fresh files. Giving up here
+    // would start with an empty folder and never copy again.
+    let renamed = (0..20).any(|i| {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        std::fs::rename(&staging, to).is_ok()
+    });
+    if !renamed {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(to.join("desktop.log")) {
+        let _ = writeln!(f, "{} copied the data from {}", ma_core::util::now_ms(), from.display());
+        for path in failed {
+            let _ = writeln!(f, "{} could not copy {}", ma_core::util::now_ms(), path.display());
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path, top: bool, deadline: std::time::Instant, failed: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(from).and_then(|e| std::fs::create_dir_all(to).map(|_| e)) else {
+        failed.push(from.to_path_buf());
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // The old copy's wake port: copied, it would make this copy try to
+        // wake a program that has quit.
+        if top && name == "desktop.port" {
+            continue;
+        }
+        let (src, dst) = (entry.path(), to.join(&name));
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => copy_tree(&src, &dst, false, deadline, failed),
+            Ok(t) if t.is_file() => {
+                // The web view's helper processes can keep files open for a
+                // moment after the old copy itself has quit.
+                let mut copied = std::fs::copy(&src, &dst).is_ok();
+                while !copied && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
+                    copied = std::fs::copy(&src, &dst).is_ok();
+                }
+                if !copied {
+                    failed.push(src);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- main ---------------------------------------------------------------------
+
+/// The data folder beside the program file, used unless --data is given.
+fn default_data_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("data")))
+        .unwrap_or_else(|| PathBuf::from("data"))
+}
+
+fn data_dir(arg: Option<PathBuf>) -> PathBuf {
+    let dir = arg.unwrap_or_else(default_data_dir);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        return dir;
+    }
+    // The program folder is read-only: fall back to the user's own folder.
+    let fallback = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(APP_NAME)
+        .join("data");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn main() {
+    let mut data_arg = None;
+    let mut host_now = false;
+    let mut join_now: Option<String> = None;
+    let mut migrate_from: Option<PathBuf> = None;
+    let mut wait_port: Option<u16> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--data" => data_arg = args.next().map(PathBuf::from),
+            "--host" => host_now = true,
+            "--join" => join_now = args.next(),
+            "--install" => std::process::exit(if install().is_ok() { 0 } else { 1 }),
+            "--migrate-from" => migrate_from = args.next().map(PathBuf::from),
+            "--wait-port" => wait_port = args.next().and_then(|p| p.parse().ok()),
+            _ => {}
+        }
+    }
+    // Started by Install: let the old copy quit (it may still be serving),
+    // then take over its data. Before `data_dir`, which creates the folder.
+    if let Some(port) = wait_port {
+        wait_for_exit(port);
+    }
+    if let Some(from) = &migrate_from {
+        migrate(from, &data_arg.clone().unwrap_or_else(default_data_dir));
+    }
+    let data = data_dir(data_arg);
+    if wake_existing(&data) {
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("start runtime");
+    let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let wake_port = listen_for_wake(&data, proxy.clone());
+
+    let p = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        let open = matches!(
+            e,
+            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+                | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+        );
+        if open {
+            let _ = p.send_event(Ev::Show);
+        }
+    }));
+    let p = proxy.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+        let _ = p.send_event(Ev::Menu(e.id.0));
+    })));
+
+    let mut settings = Settings::load(&data.join("desktop.json"));
+    // Servers joined before ports were remembered: reserve the port each
+    // most likely used (its first choice), so no other server is given it
+    // together with that server's saved sign-in.
+    let before = settings.ports.len();
+    for r in &settings.recent {
+        let port = relay_base(&r.addr);
+        if !r.addr.starts_with("https://")
+            && !settings.ports.contains_key(&r.addr)
+            && !settings.ports.values().any(|&p| p == port)
+        {
+            settings.ports.insert(r.addr.clone(), port);
+        }
+    }
+    if settings.ports.len() != before {
+        settings.save(&data.join("desktop.json"));
+    }
+    let ports = Arc::new(Mutex::new(settings.ports.clone()));
+    let ctx = WebContext::new(Some(data.join("webview")));
+    let mut shell = Shell {
+        data,
+        settings,
+        rt,
+        proxy,
+        ctx,
+        win: None,
+        tray: None,
+        host: None,
+        busy: None,
+        error: None,
+        shared: Arc::new(Mutex::new(Shared::default())),
+        relays: Arc::new(Mutex::new(HashMap::new())),
+        ports,
+        dialer: Arc::new(Dialer::new()),
+        online: None,
+        wake_port,
+    };
+
+    event_loop.run(move |event, target, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                let menu = Menu::new();
+                let _ = menu.append_items(&[
+                    &MenuItem::with_id("open", "Open Spot", true, None),
+                    &PredefinedMenuItem::separator(),
+                    &MenuItem::with_id("quit", "Quit Spot", true, None),
+                ]);
+                let mut tray = TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_menu_on_left_click(false)
+                    .with_tooltip(TITLE);
+                if let Ok(icon) = tray_icon::Icon::from_rgba(ICON32.to_vec(), 32, 32) {
+                    tray = tray.with_icon(icon);
+                }
+                shell.tray = tray.build().ok();
+
+                shell.show(target);
+                if let Some(addr) = join_now.take() {
+                    shell.start_join(&addr);
+                } else if host_now || shell.settings.autohost {
+                    shell.start_host();
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if shell.close_window() {
+                    *flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(ev) => match ev {
+                Ev::Show => shell.show(target),
+                Ev::Menu(id) => match id.as_str() {
+                    "open" => shell.show(target),
+                    "quit" => *flow = ControlFlow::Exit,
+                    _ => {}
+                },
+                Ev::Ipc { uri, body } => match body.strip_prefix("win:") {
+                    Some(cmd) => {
+                        if shell.window_command(cmd) {
+                            *flow = ControlFlow::Exit;
+                        }
+                    }
+                    None => shell.on_ipc(&uri, &body),
+                },
+                Ev::Hosted(Ok(app)) => {
+                    shell.busy = None;
+                    let url = format!("{}/", app.local_url());
+                    shell.shared.lock().unwrap().trusted = Some(url.clone());
+                    if let Some(tray) = &shell.tray {
+                        let _ = tray.set_tooltip(Some(format!("{TITLE}: your server is running")));
+                    }
+                    shell.online = if app.internet.is_some() { None } else { Some(false) };
+                    shell.host = Some(app);
+                    shell.navigate(&url);
+                }
+                Ev::Hosted(Err(e)) => shell.fail(e),
+                Ev::Online(ok) => {
+                    shell.online = Some(ok);
+                    shell.push_state();
+                }
+                Ev::Joined(Ok(j)) => {
+                    shell.busy = None;
+                    shell.settings.recent.retain(|r| r.addr != j.addr);
+                    shell.settings.recent.insert(0, Recent { addr: j.addr, name: j.name });
+                    shell.settings.recent.truncate(8);
+                    shell.save_settings();
+                    shell.navigate(&j.url);
+                }
+                Ev::Joined(Err(e)) => shell.fail(e),
+                Ev::Installed(Ok(exe)) => {
+                    // Continue in the installed copy. Once this copy has
+                    // quit, it takes over this data folder (and the hosting).
+                    let mut cmd = std::process::Command::new(&exe);
+                    cmd.arg("--migrate-from").arg(migration_source(&shell.data));
+                    if let Some(port) = shell.wake_port {
+                        cmd.arg("--wait-port").arg(port.to_string());
+                    }
+                    if shell.host.is_some() {
+                        cmd.arg("--host");
+                    }
+                    match cmd.spawn() {
+                        Ok(_) => *flow = ControlFlow::Exit,
+                        Err(e) => shell.fail(format!("Installed, but the installed copy could not be started: {e}")),
+                    }
+                }
+                Ev::Installed(Err(e)) => shell.fail(e),
+                Ev::Loaded => shell.push_state(),
+                Ev::PortsChanged => shell.save_settings(),
+            },
+            _ => {}
+        }
+    });
+}

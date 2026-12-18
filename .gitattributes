@@ -1,0 +1,9 @@
+* text=auto
+*.rs text eol=lf
+*.js text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.cmd text eol=crlf
+*.rgba binary
+*.ico binary
+*.png binary

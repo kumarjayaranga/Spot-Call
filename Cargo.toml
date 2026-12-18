@@ -1,0 +1,56 @@
+[package]
+name = "ma-servers"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Spot: a self-hosted, open-source community chat app with text and voice channels."
+build = "build.rs"
+
+[lib]
+name = "ma_core"
+path = "src/lib.rs"
+
+# Console-only server. Smallest memory use, also builds on Linux.
+[[bin]]
+name = "spot-server"
+path = "src/bin/server.rs"
+
+# Desktop program: window + tray icon, can host or join.
+[[bin]]
+name = "spot-desktop"
+path = "src/bin/desktop.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:wry", "dep:tao", "dep:tray-icon"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "time", "signal", "io-util"] }
+axum = { version = "0.7", features = ["ws", "multipart"] }
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+redb = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+getrandom = "0.2"
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+# Internet joining: peer-to-peer connections dialled by the host's key.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
+
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
+tray-icon = { version = "0.28", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

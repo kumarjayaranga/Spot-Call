@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>Spot</title>
+<style>
+  /* Spot start screen. Shown by the desktop program from memory,
+     before any server is reachable. Same look as the chat: a sidebar and
+     panes that fill the window. */
+  :root { --bg:#111113; --side:#0b0b0d; --line:rgb(255 255 255 / .07); --text:#f2f2f4; --muted:#a0a0a8; --accent:#5865f2; --danger:#ff453a; --ok:#30d158; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text); overflow: hidden; -webkit-font-smoothing: antialiased; user-select: none;
+    font: 14px/1.45 -apple-system, "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  [hidden] { display: none !important; }
+  h1, h2, h3, p { margin: 0; }
+  button, input { font: inherit; color: inherit; }
+  button { border: 0; cursor: pointer; }
+  :focus-visible { outline: 3px solid rgb(88 101 242 / .5); outline-offset: 1px; }
+
+  main { height: 100%; display: grid; grid-template-columns: 250px minmax(0, 1fr) minmax(0, 1fr); }
+  section, aside { min-height: 0; overflow-y: auto; padding: 22px; display: flex; flex-direction: column; gap: 10px; }
+  aside { background: var(--side); border-right: 1px solid var(--line); gap: 4px; }
+  section + section { border-left: 1px solid var(--line); }
+  aside .wordmark { display: block; width: 190px; height: auto; margin: 2px 0 12px; flex: none; }
+  h1 { line-height: 0; }
+  h2 { font-size: 16px; font-weight: 600; }
+  h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin-top: 10px; }
+  p { color: var(--muted); font-size: 13px; line-height: 1.5; }
+  .fine { font-size: 12px; }
+  .fine b, p b { color: var(--text); font-weight: 600; }
+  .spacer { flex: 1; }
+  .install { padding: 12px; border-radius: 10px; background: rgb(255 255 255 / .06); box-shadow: inset 0 0 0 1px var(--line); display: grid; gap: 8px; }
+  .install b { font-size: 13.5px; }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; padding: 5px 14px; border-radius: 7px; font-weight: 500; font-size: 13.5px; white-space: nowrap;
+    background: rgb(255 255 255 / .11); box-shadow: inset 0 .5px 0 rgb(255 255 255 / .16), 0 .5px 1px rgb(0 0 0 / .4); }
+  .btn:hover { background: rgb(255 255 255 / .16); }
+  .btn:active { filter: brightness(.88); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.primary { color: #fff; background: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.1); }
+  .btn.wide { width: 100%; padding: 8px 14px; }
+  input[type=text] { width: 100%; padding: 7px 10px; border: 0; border-radius: 7px; background: rgb(255 255 255 / .06); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .1); user-select: text; }
+  input[type=text]:focus { outline: 3px solid rgb(88 101 242 / .5); }
+  input::placeholder { color: #717178; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  label.check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+  label.check input { width: 15px; height: 15px; accent-color: var(--accent); margin: 0; }
+
+  .error { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); width: max-content; max-width: min(560px, calc(100% - 40px)); z-index: 5; margin: 0; padding: 10px 14px; border-radius: 9px; background: #3a1512; box-shadow: inset 0 0 0 1px rgb(255 69 58 / .4), 0 12px 30px -10px #000; color: #ffb4ae; font-size: 13px; user-select: text; }
+  .live { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--ok); }
+  .live::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
+  .addr { font: 12.5px/1.5 "SF Mono", "Cascadia Code", Consolas, monospace; padding: 9px 11px; border-radius: 8px; background: rgb(0 0 0 / .3); box-shadow: inset 0 0 0 1px var(--line); word-break: break-all; user-select: all; }
+
+  .recent { display: grid; gap: 2px; margin: 0 -8px; }
+  .recent h3 { padding: 0 8px 2px; }
+  .srv { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 7px; cursor: pointer; }
+  .srv:hover { background: rgb(255 255 255 / .08); }
+  .srv .grow { flex: 1; min-width: 0; }
+  .srv b { display: block; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .srv span { display: block; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .srv .x { width: 22px; height: 22px; border-radius: 6px; background: none; color: var(--muted); opacity: 0; font-size: 15px; line-height: 1; }
+  .srv:hover .x { opacity: 1; }
+  .srv .x:hover { background: rgb(255 255 255 / .14); color: var(--text); }
+
+  @media (max-width: 760px) {
+    main { grid-template-columns: minmax(0, 1fr); grid-auto-rows: min-content; overflow-y: auto; }
+    section, aside { overflow: visible; }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); }
+    section + section { border-left: 0; border-top: 1px solid var(--line); }
+    .spacer { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <aside>
+    <h1><img class="wordmark" src="wordmark.png" alt="Spot" width="190" height="69"></h1>
+    <p>Your own community, hosted on your own PC.</p>
+    <div class="spacer"></div>
+    <div class="install" id="installCard" hidden>
+      <b>Install on this PC</b>
+      <p class="fine">Adds Desktop and Start Menu shortcuts. Takes a few seconds.</p>
+      <button class="btn primary" id="installBtn">Install</button>
+    </div>
+    <p class="fine" id="foot">Spot · open source</p>
+  </aside>
+
+  <section>
+    <h2>Host a server</h2>
+    <div id="hostOff" style="display:contents">
+      <p>Turn this PC into a server. You get an invite code, and friends on any network join with it. Windows may ask to allow network access the first time: choose Allow.</p>
+      <button class="btn primary wide" id="hostBtn">Start hosting</button>
+      <label class="check"><input type="checkbox" id="internet"> Friends can join over the internet</label>
+      <p class="fine">Uses the free public relay servers of the open-source iroh project to connect PCs on different networks. Everything sent is encrypted between your PC and your friend's PC. Untick to host for your own Wi-Fi only.</p>
+    </div>
+    <div id="hostOn" style="display:contents" hidden>
+      <div class="live">Your server is running</div>
+      <div id="inviteBox" style="display:contents">
+        <p>Send this invite code to your friends. It never changes.</p>
+        <div class="addr" id="invite"></div>
+        <div class="row"><button class="btn" id="copyBtn" type="button">Copy invite code</button><span class="fine" id="netState" style="color:var(--muted)"></span></div>
+      </div>
+      <p class="fine">On the same Wi-Fi, this address also works: <b id="hostAddr"></b></p>
+      <button class="btn primary wide" id="openBtn">Open my server</button>
+      <p class="fine">Closing the window keeps the server running in the system tray and frees most of its memory.</p>
+    </div>
+    <div class="spacer"></div>
+    <label class="check"><input type="checkbox" id="autohost"> Start hosting whenever Spot opens</label>
+  </section>
+
+  <section>
+    <h2>Join a server</h2>
+    <p>Paste the invite code the host sent you.</p>
+    <form class="row" id="joinForm">
+      <input type="text" id="addr" placeholder="spot-… invite code, or an address" spellcheck="false" autocomplete="off" maxlength="200">
+      <button class="btn primary" id="joinBtn">Join</button>
+    </form>
+    <div class="recent" id="recent"></div>
+  </section>
+</main>
+<p class="error" id="error" role="alert" hidden></p>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const post = (obj) => window.ipc.postMessage(JSON.stringify(obj));
+let busy = false;
+
+// The program calls this with its current state.
+window.maState = (s) => {
+  busy = !!s.busy;
+  $('installCard').hidden = s.installed;
+  $('installBtn').disabled = busy;
+  $('installBtn').textContent = s.busy === 'install' ? 'Installing…' : 'Install';
+  $('hostOff').hidden = s.hosting;
+  $('hostOn').hidden = !s.hosting;
+  $('hostBtn').disabled = busy;
+  $('hostBtn').textContent = s.busy === 'host' ? 'Starting…' : 'Start hosting';
+  $('hostAddr').textContent = (s.lan || ('http://127.0.0.1:' + s.port)).replace('http://', '');
+  $('inviteBox').hidden = !s.invite;
+  $('invite').textContent = s.invite || '';
+  $('netState').textContent = s.online === true ? 'Ready: friends can join now.'
+    : s.online === false ? 'No internet connection yet. Friends can join once this PC is online.' : 'Connecting…';
+  $('internet').checked = s.internet;
+  $('autohost').checked = s.autohost;
+  $('joinBtn').disabled = busy;
+  $('joinBtn').textContent = s.busy === 'join' ? 'Joining…' : 'Join';
+  $('error').hidden = !s.error;
+  $('error').textContent = s.error || '';
+  $('foot').textContent = 'Spot ' + s.version + ' · open source · MIT licence';
+
+  const box = $('recent');
+  box.replaceChildren();
+  if (s.recent.length) {
+    const head = document.createElement('h3');
+    head.textContent = 'Recent';
+    box.append(head);
+  }
+  for (const r of s.recent) {
+    const row = document.createElement('div');
+    row.className = 'srv';
+    const text = document.createElement('div');
+    text.className = 'grow';
+    const name = document.createElement('b');
+    name.textContent = r.name;
+    const addr = document.createElement('span');
+    addr.textContent = r.addr;
+    text.append(name, addr);
+    const x = document.createElement('button');
+    x.className = 'x'; x.title = 'Remove from this list'; x.textContent = '×';
+    x.onclick = (e) => { e.stopPropagation(); post({ cmd: 'forget', addr: r.addr }); };
+    row.onclick = () => { if (!busy) post({ cmd: 'join', addr: r.addr }); };
+    row.append(text, x);
+    box.append(row);
+  }
+};
+
+$('installBtn').onclick = () => post({ cmd: 'install' });
+$('hostBtn').onclick = () => post({ cmd: 'host' });
+$('openBtn').onclick = () => post({ cmd: 'open' });
+$('autohost').onchange = (e) => post({ cmd: 'autohost', on: e.target.checked });
+$('internet').onchange = (e) => post({ cmd: 'internet', on: e.target.checked });
+$('copyBtn').onclick = async () => {
+  const text = $('invite').textContent;
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const r = document.createRange(); r.selectNodeContents($('invite'));
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); document.execCommand('copy'); sel.removeAllRanges();
+  }
+  $('copyBtn').textContent = 'Copied';
+  setTimeout(() => { $('copyBtn').textContent = 'Copy invite code'; }, 1600);
+};
+$('joinForm').onsubmit = (e) => {
+  e.preventDefault();
+  const addr = $('addr').value.trim();
+  if (addr && !busy) post({ cmd: 'join', addr });
+};
+post({ cmd: 'boot' });
+</script>
+</body>
+</html>

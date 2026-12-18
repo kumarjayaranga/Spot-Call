@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Spot</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- Sign in / create account -->
+<main id="auth" class="auth" hidden>
+  <aside class="auth-side">
+    <h1 class="wordmark"><img src="/wordmark.png" alt="Spot" width="220" height="80"></h1>
+    <p class="sub" id="authServer">Spot</p>
+    <p class="hint">A private community hosted on a member's own PC. Text channels, file sharing and voice.</p>
+  </aside>
+  <section class="auth-main"><div class="card">
+    <div class="tabs" role="tablist">
+      <button type="button" id="tabLogin" class="tab on" role="tab">Sign in</button>
+      <button type="button" id="tabRegister" class="tab" role="tab">Create account</button>
+    </div>
+    <form id="authForm" autocomplete="on">
+      <label>Name
+        <input id="authName" name="username" maxlength="24" autocomplete="username" required>
+      </label>
+      <label>Password
+        <input id="authPass" name="password" type="password" maxlength="128" autocomplete="current-password" required>
+      </label>
+      <p class="hint" id="authHint" hidden></p>
+      <p class="error" id="authError" role="alert" hidden></p>
+      <button class="btn primary wide" id="authGo">Sign in</button>
+    </form>
+    <button type="button" class="link" id="authSwitch" hidden>Switch server</button>
+  </div></section>
+</main>
+
+<!-- Main interface -->
+<div id="app" class="app" hidden>
+  <aside class="glass side" id="side">
+    <header class="server-head">
+      <img src="/icon.png" alt="" width="38" height="38">
+      <div class="grow">
+        <b id="serverName">Spot</b>
+        <span id="serverSub">0 online</span>
+      </div>
+      <button type="button" class="ibtn" id="serverBtn" title="Server and invites"></button>
+    </header>
+    <nav id="channels" class="scroll" aria-label="Channels"></nav>
+    <div id="voiceDock" class="voice-dock" hidden></div>
+    <footer class="me">
+      <div id="meCard" class="me-card"></div>
+      <button type="button" class="ibtn" id="micBtn" title="Mute microphone"></button>
+      <button type="button" class="ibtn" id="deafBtn" title="Mute sound"></button>
+      <button type="button" class="ibtn" id="prefsBtn" title="Settings"></button>
+    </footer>
+  </aside>
+
+  <section class="glass chat" id="chat">
+    <header class="chat-head">
+      <button type="button" class="ibtn only-narrow" id="openSide" title="Channels"></button>
+      <span class="ch-mark" id="chMark"></span>
+      <h2 id="chName"></h2>
+      <p id="chTopic"></p>
+      <span class="grow"></span>
+      <button type="button" class="ibtn" id="membersBtn" title="Members"></button>
+    </header>
+    <div id="messages" class="messages scroll" role="log" aria-live="polite"></div>
+    <div id="typing" class="typing" aria-live="polite"></div>
+    <form id="composer" class="composer">
+      <div id="suggest" class="suggest glass" hidden></div>
+      <div id="replyBar" class="reply-bar" hidden></div>
+      <div id="pending" class="pending"></div>
+      <div class="capsule">
+        <button type="button" class="ibtn" id="attachBtn" title="Attach files"></button>
+        <textarea id="input" rows="1" maxlength="4000" placeholder="Message" aria-label="Message"></textarea>
+        <button class="ibtn send" id="sendBtn" title="Send"></button>
+      </div>
+      <input type="file" id="fileInput" multiple hidden>
+    </form>
+    <div class="drop-hint" id="dropHint" hidden>Drop files to attach</div>
+  </section>
+
+  <aside class="glass members" id="members">
+    <h3>Members</h3>
+    <div id="memberList" class="scroll"></div>
+  </aside>
+</div>
+
+<div id="banner" class="banner glass" hidden></div>
+<div id="layer"></div>
+<div id="toasts" class="toasts" aria-live="assertive"></div>
+<div id="audio" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+target/
+data/
+dist/
+.claude/
+*.exe
