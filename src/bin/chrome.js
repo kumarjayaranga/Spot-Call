@@ -26,7 +26,8 @@
       .lights { display: flex; gap: 8px; padding: 0 12px; height: 100%; align-items: center; }
       button { width: 12px; height: 12px; padding: 0; border: 0; border-radius: 50%; display: grid; place-items: center; cursor: default;
         box-shadow: inset 0 0 0 .5px rgb(0 0 0 / .25); }
-      button svg { width: 8px; height: 8px; opacity: 0; stroke: rgb(0 0 0 / .6); stroke-width: 1.3; fill: none; stroke-linecap: round; }
+      button svg { width: 12px; height: 12px; opacity: 0; fill: none; stroke-width: 1.25; stroke-linecap: round; }
+      .c svg { stroke: #4d0000; } .m svg { stroke: #995700; } .z svg { fill: #006500; stroke: none; }
       .lights:hover svg { opacity: 1; }
       button:active { filter: brightness(.8); }
       .c { background: #ff5f57; } .m { background: #febc2e; } .z { background: #28c840; }
@@ -45,21 +46,26 @@
     const el = (tag, cls, parent) => { const e = document.createElement(tag); e.className = cls; parent.append(e); return e; };
     const bar = el('div', 'bar', wrap);
     const lights = el('div', 'lights', bar);
-    const glyphs = { c: 'M1.5 1.5l5 5M6.5 1.5l-5 5', m: 'M1.2 4h5.6', z: 'M4 1.2v5.6M1.2 4h5.6' };
+    // The symbols macOS shows on hover. The green one is two triangles that
+    // point out to the top-right and bottom-left corners, or back in when the
+    // window is maximised.
+    const ZOOM_OUT = 'M4.3 2.9H9.1V7.7ZM2.9 4.3V9.1H7.7Z', ZOOM_IN = 'M6.4 2.4V5.6H9.6ZM5.6 9.6V6.4H2.4Z';
+    const glyphs = { c: 'M3.9 3.9l4.2 4.2M8.1 3.9l-4.2 4.2', m: 'M3.1 6h5.8', z: ZOOM_OUT };
+    const paths = {};
     const light = (cls, label, cmd) => {
       const b = el('button', cls, lights);
       b.title = label; b.setAttribute('aria-label', label);
       const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      svg.setAttribute('viewBox', '0 0 8 8');
+      svg.setAttribute('viewBox', '0 0 12 12');
       const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       path.setAttribute('d', glyphs[cls]);
-      svg.append(path); b.append(svg);
+      svg.append(path); b.append(svg); paths[cls] = { b, path };
       b.addEventListener('mousedown', (e) => e.stopPropagation());
       b.addEventListener('click', () => send(cmd));
     };
     light('c', 'Close', 'close');
     light('m', 'Minimise', 'min');
-    light('z', 'Zoom', 'max');
+    light('z', 'Maximise', 'max');
     const title = el('div', 'title', bar);
     const setTitle = () => { title.textContent = document.title || 'Spot'; };
     setTitle();
@@ -73,7 +79,10 @@
       el('div', 'edge ' + cls, wrap).addEventListener('mousedown', (e) => { if (e.button === 0) { e.preventDefault(); send('resize:' + dir); } });
     }
     const state = () => {
-      wrap.classList.toggle('full', window.outerWidth >= screen.availWidth && window.outerHeight >= screen.availHeight);
+      const full = window.outerWidth >= screen.availWidth && window.outerHeight >= screen.availHeight;
+      wrap.classList.toggle('full', full);
+      paths.z.path.setAttribute('d', full ? ZOOM_IN : ZOOM_OUT);
+      paths.z.b.title = full ? 'Restore' : 'Maximise'; paths.z.b.setAttribute('aria-label', paths.z.b.title);
       wrap.classList.toggle('away', !document.hasFocus());
     };
     window.addEventListener('resize', state); window.addEventListener('focus', state); window.addEventListener('blur', state);

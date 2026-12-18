@@ -60,7 +60,14 @@ enum In {
     ServerUpdate { name: String },
     VoiceJoin { channel: u64 },
     VoiceLeave,
-    VoiceState { muted: bool, deaf: bool },
+    VoiceState {
+        muted: bool,
+        deaf: bool,
+        #[serde(default)]
+        video: bool,
+        #[serde(default)]
+        screen: bool,
+    },
     Signal { to: u64, data: Value },
 }
 
@@ -533,7 +540,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 if peers.len() >= MAX_VOICE_PEERS {
                     return Err("That voice channel is full.".into());
                 }
-                let old = v.insert(me.id, Voice { channel, conn, muted: false, deaf: false });
+                let old = v.insert(me.id, Voice { channel, conn, muted: false, deaf: false, video: false, screen: false });
                 (peers, old.filter(|o| o.conn != conn).map(|o| o.conn))
             };
             if let Some(old_conn) = replaced {
@@ -556,13 +563,15 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 app.broadcast_voice();
             }
         }
-        In::VoiceState { muted, deaf } => {
+        In::VoiceState { muted, deaf, video, screen } => {
             let changed = {
                 let mut v = app.voice.lock().unwrap();
                 match v.get_mut(&me.id) {
                     Some(s) if s.conn == conn => {
                         s.muted = muted;
                         s.deaf = deaf;
+                        s.video = video;
+                        s.screen = screen;
                         true
                     }
                     _ => false,

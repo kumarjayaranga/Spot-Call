@@ -72,6 +72,10 @@ pub struct Voice {
     pub conn: u64,
     pub muted: bool,
     pub deaf: bool,
+    /// Camera on.
+    pub video: bool,
+    /// Sharing the screen.
+    pub screen: bool,
 }
 
 pub struct App {
@@ -135,7 +139,7 @@ impl App {
         let v = self.voice.lock().unwrap();
         Value::Array(
             v.iter()
-                .map(|(u, s)| json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf }))
+                .map(|(u, s)| json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf, "video": s.video, "screen": s.screen }))
                 .collect(),
         )
     }

@@ -294,7 +294,7 @@ impl Shell {
                 let s = perm.lock().unwrap();
                 let own = s.trusted.as_deref().map(|t| s.current.starts_with(t)).unwrap_or(false);
                 match kind {
-                    PermissionKind::Microphone | PermissionKind::Notifications if own => PermissionResponse::Allow,
+                    PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::Notifications if own => PermissionResponse::Allow,
                     _ => PermissionResponse::Default,
                 }
             })

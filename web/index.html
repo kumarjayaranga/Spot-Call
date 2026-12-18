@@ -15,7 +15,7 @@
   <aside class="auth-side">
     <h1 class="wordmark"><img src="/wordmark.png" alt="Spot" width="220" height="80"></h1>
     <p class="sub" id="authServer">Spot</p>
-    <p class="hint">A private community hosted on a member's own PC. Text channels, file sharing and voice.</p>
+    <p class="hint">A private community hosted on a member's own PC. Text channels, file sharing, voice and video calls.</p>
   </aside>
   <section class="auth-main"><div class="card">
     <div class="tabs" role="tablist">
@@ -81,6 +81,24 @@
       <input type="file" id="fileInput" multiple hidden>
     </form>
     <div class="drop-hint" id="dropHint" hidden>Drop files to attach</div>
+  </section>
+
+  <!-- Voice and video call view; takes the chat's place while it shows -->
+  <section class="glass call" id="call" aria-label="Call" hidden>
+    <header class="chat-head">
+      <button type="button" class="ibtn only-narrow" id="openSide2" title="Channels"></button>
+      <span class="ch-mark" id="callMark"></span>
+      <h2 id="callName"></h2>
+      <p id="callCount"></p>
+      <span class="grow"></span>
+      <button type="button" class="btn small" id="showChat">Show chat</button>
+    </header>
+    <div class="call-body">
+      <div id="stageFocus" class="stage-focus" hidden></div>
+      <div id="stageTiles" class="stage-tiles"></div>
+      <p id="stageHint" class="stage-hint" hidden>Waiting for others to join.</p>
+      <div id="callBar" class="call-bar" role="toolbar" aria-label="Call controls"></div>
+    </div>
   </section>
 
   <aside class="glass members" id="members">

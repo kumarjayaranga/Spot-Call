@@ -6,7 +6,9 @@
 
 A small, open-source community chat program. One person hosts the server
 on their own PC; friends join it from any network with an invite code.
-Text channels, file sharing, replies, mentions and voice channels.
+Text channels, file sharing, replies, mentions and voice channels with
+video calls and screen sharing. Voice, video and screen share quality
+can be chosen in Settings.
 
 No company runs your server. Your messages and files stay in a folder on
 the host's PC.
@@ -85,19 +87,25 @@ makes an outgoing connection instead. Spot uses the open-source
 Untick **Friends can join over the internet** before hosting to keep the
 server on your own network only.
 
-**Voice over the internet:** voice audio goes directly between members
-(WebRTC), using a public STUN server to find a path. This works on most
-home connections but can fail between some pairs, mainly on mobile
-broadband. Text and files are not affected. Reliable voice everywhere
-needs a TURN relay, which this version does not include; you can pass
-your own with `--ice`.
+**Voice over the internet:** voice audio, camera video and screen
+sharing go directly between members (WebRTC), using a public STUN
+server to find a path. This works on most home connections but can fail
+between some pairs, mainly on mobile broadband. Text and files are not
+affected. Reliable voice everywhere needs a TURN relay, which this
+version does not include; you can pass your own with `--ice`.
+
+Video uses far more upload than voice: your camera and screen are sent
+to each person in the call separately, so with four others a 720p camera
+needs about 10 Mbit/s of upload. Lower the quality in Settings if the
+picture stutters. Video follows the same direct connections as voice, so
+it works where voice works.
 
 ## Same Wi-Fi, no install
 
 People on the host's network can also open the address shown under the
 invite code (for example `http://192.168.1.50:7777`) in a web browser.
-Browsers only allow the microphone on secure pages, so for voice from a
-browser use the `https://…:7443` address and accept the certificate
+Browsers only allow the microphone, camera and screen sharing on secure
+pages, so for calls from a browser use the `https://…:7443` address and accept the certificate
 warning once (the certificate is made by the host's PC).
 
 ## Memory use

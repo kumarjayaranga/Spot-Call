@@ -1,5 +1,5 @@
 'use strict';
-// MA Servers client. Plain JavaScript, no build step, no dependencies.
+// Spot client. Plain JavaScript, no build step, no dependencies.
 // Anything typed by a user is put on the page with text nodes only, never
 // as HTML, so a message can not inject markup or scripts.
 (() => {
@@ -50,6 +50,11 @@ const ICONS = {
   crown: 'M2 19h20M3 7l4.5 5L12 5l4.5 7L21 7l-2 9H5L3 7z',
   link: 'M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1',
   home: 'M3 12 12 3l9 9M5 10v10h14V10',
+  camera: 'M23 7l-7 5 7 5V7zM3 5h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z',
+  cameraOff: 'M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2M10.7 5H14a2 2 0 0 1 2 2v3.3l1 1L23 7v10M1 1l22 22',
+  screen: 'M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 21h8M12 17v4M12 14V8M9 11l3-3 3 3',
+  screenOff: 'M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 21h8M12 17v4M9.5 8l5 5M14.5 8l-5 5',
+  fullscreen: 'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3',
 };
 function icon(name, size = 18) {
   const svg = document.createElementNS(NS, 'svg');
@@ -73,7 +78,28 @@ const desktop = !!(window.ipc && typeof window.ipc.postMessage === 'function');
 const ipc = (msg) => { try { window.ipc.postMessage(msg); } catch { /* not in the desktop program */ } };
 
 // ---- state ----------------------------------------------------------------
-const prefs = Object.assign({ calm: false, notify: false, mic: '', members: true }, LS.get('prefs', {}));
+const prefs = Object.assign({
+  calm: false, notify: false, mic: '', members: true,
+  voiceQ: 'standard', ns: true, ec: true, agc: true,
+  cam: '', camQ: '720', screenQ: '1080p30', screenHint: 'detail', screenAudio: true,
+}, LS.get('prefs', {}));
+
+// Quality presets. br = most bits per second sent to each person.
+const VOICE_Q = { low: ['Low (24 kbps)', 24000], standard: ['Standard (64 kbps)', 64000], high: ['High (128 kbps)', 128000], best: ['Best (256 kbps)', 256000] };
+const CAM_Q = {
+  360: { label: '360p 15 fps', w: 640, h: 360, fps: 15, br: 500e3 },
+  480: { label: '480p 30 fps', w: 854, h: 480, fps: 30, br: 1000e3 },
+  720: { label: '720p 30 fps', w: 1280, h: 720, fps: 30, br: 2500e3 },
+  1080: { label: '1080p 30 fps', w: 1920, h: 1080, fps: 30, br: 4500e3 },
+};
+const SCREEN_Q = {
+  '720p15': { label: '720p 15 fps', w: 1280, h: 720, fps: 15, br: 1500e3 },
+  '1080p30': { label: '1080p 30 fps', w: 1920, h: 1080, fps: 30, br: 4000e3 },
+  '1080p60': { label: '1080p 60 fps', w: 1920, h: 1080, fps: 60, br: 7000e3 },
+  '1440p30': { label: '1440p 30 fps', w: 2560, h: 1440, fps: 30, br: 7000e3 },
+};
+const camQ = () => CAM_Q[prefs.camQ] || CAM_Q[720];
+const screenQ = () => SCREEN_Q[prefs.screenQ] || SCREEN_Q['1080p30'];
 const S = {
   token: LS.get('token', null), ws: null, retry: 500, retryTimer: 0, pingTimer: 0,
   me: 0, server: { name: 'Spot' }, users: new Map(), online: new Set(),
@@ -81,7 +107,20 @@ const S = {
   voice: [], ice: [], maxUpload: 25, httpsPort: null, port: 7777, lanIp: null,
   pending: [], replyTo: null, draft: null, typing: new Map(), rid: 1, waiting: new Map(), ready: false,
 };
-const V = { channel: null, stream: null, peers: new Map(), muted: false, deaf: false, joining: false, ctx: null, meters: new Map(), timer: 0, speaking: new Set() };
+const V = {
+  channel: null, stream: null, peers: new Map(), muted: false, deaf: false, joining: false, ctx: null, meters: new Map(), timer: 0, speaking: new Set(),
+  // Camera and screen share (local tracks and preview streams).
+  cam: null, camStream: null, camBusy: false, screen: null, screenAudio: null, screenStream: null, screenBusy: false,
+  camWant: false,      // the user wants the camera on (also while it is still opening)
+  camGen: 0,           // bumped on every camera start/stop, so a late camera answer can tell it is stale
+  camAgain: false,     // a camera start was asked for while one was opening; run it after
+  onDevices: null,     // refills the device lists while Settings is open
+  gen: 0,              // bumped on every teardown, so a late camera/screen answer can tell the call is gone
+  stage: false,        // the call view is showing instead of the chat
+  focus: null,         // key of the tile shown large, or null for the grid
+  tiles: new Map(),    // key ('u<id>' person, 's<id>' screen) -> { el, video, av, label, ... }
+};
+const CTRL = {};       // call buttons, made once in wire() and updated in place
 
 const me = () => S.users.get(S.me);
 const rank = (u) => ({ owner: 3, admin: 2, member: 1 }[u && u.role] || 0);
@@ -89,6 +128,8 @@ const staff = () => rank(me()) >= 2;
 const uname = (id) => (S.users.get(id) || {}).name || 'Unknown';
 const hue = (id) => (Number(id) * 137.508) % 360;
 const channel = (id) => S.channels.find((c) => c.id === id);
+// The server's voice list has no fixed order; sort it so rows and tiles stay put.
+const byUser = (a, b) => a.user - b.user;
 
 function applyPrefs() {
   document.documentElement.classList.toggle('calm', !!prefs.calm);
@@ -312,7 +353,7 @@ const ON = {
       if (pinned || m.author === S.me) scrollBottom();
     }
     S.typing.delete(m.channel + ':' + m.author); renderTyping();
-    const seen = here && document.hasFocus() && (pinned || m.author === S.me);
+    const seen = here && !V.stage && document.hasFocus() && (pinned || m.author === S.me);
     if (seen || m.author === S.me) markRead(m.channel);
     else {
       if (mentionsMe(m)) S.mentions[m.channel] = (S.mentions[m.channel] || 0) + 1;
@@ -349,7 +390,7 @@ const ON = {
   },
   user({ user }) {
     S.users.set(user.id, user); S.mentionRe = null;
-    renderMembers(); renderMe(); renderChannels();
+    renderMembers(); renderMe(); renderChannels(); renderStage();
     if (S.cur) renderMessages(true);
   },
   channel({ channel: c }) {
@@ -357,12 +398,22 @@ const ON = {
     if (i >= 0) S.channels[i] = c; else S.channels.push(c);
     renderChannels();
     if (c.id === S.cur) renderHead();
+    if (c.id === V.channel) { renderVoiceDock(); renderStage(); } // renamed call
   },
   channel_delete(m) {
     S.channels = S.channels.filter((c) => c.id !== m.id);
     S.msgs.delete(m.id);
-    if (S.cur === m.id) { const next = S.channels.find((c) => c.kind === 'text'); openChannel(next ? next.id : null); }
-    else renderChannels();
+    if (S.cur !== m.id) return renderChannels();
+    const next = S.channels.find((c) => c.kind === 'text');
+    if (!V.stage) return openChannel(next ? next.id : null);
+    // The call view is showing: only swap the chat behind it, and stay in the call view.
+    S.cur = next ? next.id : null;
+    cancelReply();
+    renderHead(); renderMessages(false); renderTyping(); renderChannels();
+    if (!S.cur) return;
+    LS.set('chan', S.cur);
+    const cache = S.msgs.get(S.cur);
+    if (!cache || !cache.loaded) loadHistory(S.cur, false);
   },
   server(m) { S.server.name = m.name; renderServer(); },
 
@@ -377,7 +428,7 @@ const ON = {
         for (const uid of now) if (!before.has(uid) && uid !== S.me) beep(true);
       }
     }
-    renderChannels(); renderVoiceDock();
+    renderChannels(); renderVoiceDock(); renderStage();
   },
   voice_joined(m) {
     // An unrelated error toast may have cancelled the join meanwhile; the
@@ -389,7 +440,8 @@ const ON = {
     V.timer = setInterval(sampleMeters, 120);
     for (const uid of m.peers) peer(uid, true);
     beep(true);
-    renderVoiceDock(); renderChannels(); renderMe();
+    renderVoiceDock(); renderMe();
+    showStage(true);
   },
   voice_moved() { voiceTeardown(); toast('Voice moved to your other window.'); },
   signal(m) { onSignal(m); },
@@ -408,12 +460,14 @@ function titleText() {
 }
 
 function renderMe() {
+  renderCallControls();
   const u = me();
   if (!u) return;
   $('#meCard').replaceChildren(avatar(u, true), h('div', { class: 'grow' }, h('b', null, u.name), h('span', null, u.role)));
   const mic = $('#micBtn'), deaf = $('#deafBtn');
-  mic.replaceChildren(icon(V.muted ? 'micOff' : 'mic')); mic.classList.toggle('on', V.muted);
-  mic.title = V.muted ? 'Unmute microphone' : 'Mute microphone';
+  const muted = V.muted || V.deaf;
+  mic.replaceChildren(icon(muted ? 'micOff' : 'mic')); mic.classList.toggle('on', muted);
+  mic.title = muted ? 'Unmute microphone' : 'Mute microphone';
   deaf.replaceChildren(icon(V.deaf ? 'headOff' : 'head')); deaf.classList.toggle('on', V.deaf);
   deaf.title = V.deaf ? 'Turn sound back on' : 'Mute sound';
 }
@@ -438,22 +492,28 @@ function renderChannels() {
 
   kids.push(section('Text', 'text'));
   for (const c of S.channels.filter((c) => c.kind === 'text')) {
-    const unread = c.id !== S.cur && isUnread(c.id);
+    // While the call view shows, the current channel is not being read.
+    const showing = c.id === S.cur && !V.stage;
+    const unread = !showing && isUnread(c.id);
     const count = S.mentions[c.id] || 0;
-    kids.push(h('div', Object.assign({ class: 'ch' + (c.id === S.cur ? ' active' : '') + (unread ? ' unread' : ''), tabIndex: 0, role: 'button' }, activate(() => openChannel(c.id))),
+    kids.push(h('div', Object.assign({ class: 'ch' + (showing ? ' active' : '') + (unread ? ' unread' : ''), tabIndex: 0, role: 'button' }, activate(() => openChannel(c.id))),
       icon('hash', 17), h('span', { class: 'label' }, c.name),
       count ? h('span', { class: 'count' }, count) : unread && h('i', { class: 'dot' }),
       editBtn(c)));
   }
   kids.push(section('Voice', 'voice'));
   for (const c of S.channels.filter((c) => c.kind === 'voice')) {
-    const inside = S.voice.filter((v) => v.channel === c.id);
-    kids.push(h('div', Object.assign({ class: 'ch' + (V.channel === c.id ? ' live' : ''), tabIndex: 0, role: 'button', title: V.channel === c.id ? 'You are in this voice channel' : 'Join voice' }, activate(() => voiceJoin(c.id))),
+    const inside = S.voice.filter((v) => v.channel === c.id).sort(byUser);
+    const here = V.channel === c.id;
+    kids.push(h('div', Object.assign({ class: 'ch' + (here ? ' live' : '') + (here && V.stage ? ' active' : ''), tabIndex: 0, role: 'button', title: here ? 'Open call' : 'Join voice' }, activate(() => (here ? showStage(true) : voiceJoin(c.id)))),
       icon('volume', 17), h('span', { class: 'label' }, c.name), editBtn(c)));
     if (inside.length) {
+      const bad = (name) => { const s = icon(name, 14); s.classList.add('bad'); return s; };
       kids.push(h('div', { class: 'vusers' }, inside.map((v) => h('div', { class: 'vu' + (V.speaking.has(v.user) ? ' speaking' : ''), dataset: { vu: v.user } },
         avatar(S.users.get(v.user)), h('span', { class: 'label' }, uname(v.user)),
-        v.deaf ? icon('headOff', 14) : v.muted && icon('micOff', 14)))));
+        h('span', { class: 'vu-ic' },
+          v.video && icon('camera', 14), v.screen && icon('screen', 14),
+          v.deaf ? bad('headOff') : v.muted && bad('micOff'))))));
     }
   }
   nav.replaceChildren(...kids);
@@ -465,9 +525,33 @@ function renderVoiceDock() {
   dock.hidden = !V.channel;
   if (!V.channel) return;
   const c = channel(V.channel);
-  dock.replaceChildren(
-    h('div', { class: 'grow' }, h('b', null, 'Voice connected'), h('span', null, c ? c.name : '')),
-    h('button', { class: 'ibtn on', type: 'button', title: 'Leave voice', onclick: voiceLeave }, icon('leave')));
+  CTRL.dockName.textContent = c ? c.name : '';
+  renderCallControls();
+}
+
+// Sets a call button's icon, label and state without rebuilding it, so
+// keyboard focus stays on it.
+function setBtn(btn, ic, label, cls) {
+  if (btn.dataset.ic !== ic) { btn.dataset.ic = ic; btn.replaceChildren(icon(ic, btn.dataset.size ? Number(btn.dataset.size) : 18)); }
+  btn.title = label; btn.setAttribute('aria-label', label);
+  for (const [k, on] of Object.entries(cls || {})) btn.classList.toggle(k, !!on);
+}
+
+function renderCallControls() {
+  if (!CTRL.mic) return;
+  const muted = V.muted || V.deaf;
+  // The camera button follows what the user asked for, so a click while it opens cancels it.
+  const camOn = !!(V.cam || V.camWant);
+  const cam = camOn ? 'Turn off camera' : 'Turn on camera';
+  const scr = V.screen ? 'Stop sharing' : 'Share screen';
+  // Deafened counts as muted here; clicking then turns both off (see toggleMute).
+  setBtn(CTRL.mic, muted ? 'micOff' : 'mic', muted ? 'Unmute microphone' : 'Mute microphone', { off: muted });
+  setBtn(CTRL.cam, camOn ? 'camera' : 'cameraOff', cam, { active: camOn });
+  setBtn(CTRL.screen, V.screen ? 'screenOff' : 'screen', scr, { active: !!V.screen });
+  setBtn(CTRL.dockCam, camOn ? 'camera' : 'cameraOff', cam, { act: camOn });
+  setBtn(CTRL.dockScreen, V.screen ? 'screenOff' : 'screen', scr, { act: !!V.screen });
+  CTRL.mic.setAttribute('aria-pressed', String(muted));
+  for (const [b, on] of [[CTRL.cam, camOn], [CTRL.dockCam, camOn], [CTRL.screen, V.screen], [CTRL.dockScreen, V.screen]]) b.setAttribute('aria-pressed', String(!!on));
 }
 
 function renderMembers() {
@@ -700,6 +784,7 @@ function openChannel(id) {
   if (old && S.cur !== id && old.list.length > 50) { old.list = old.list.slice(-50); old.more = true; }
   S.cur = id;
   if (id) LS.set('chan', id);
+  setStage(false); // back to the chat; a running call carries on
   cancelReply();
   $('#app').classList.remove('show-side');
   renderHead(); renderChannels(); renderMessages(false); renderTyping();
@@ -967,6 +1052,7 @@ function memberDialog(id) {
 }
 
 function prefsDialog() {
+  let stopDevices = null;
   dialog('Settings', (body, close) => {
     const toggle = (label, note, key, after) => h('label', { class: 'toggle' },
       h('input', { type: 'checkbox', checked: !!prefs[key], onchange: (e) => { prefs[key] = e.target.checked; applyPrefs(); if (after) after(e.target); } }),
@@ -982,14 +1068,59 @@ function prefsDialog() {
         if (p !== 'granted') { prefs.notify = false; box.checked = false; applyPrefs(); toast('Notifications are blocked for this page.', true); }
       }));
 
+    // A labelled select bound to prefs[key]; options are [value, text] pairs.
+    const pick = (label, key, options, after) => {
+      const s = h('select', { onchange: () => { prefs[key] = s.value; applyPrefs(); if (after) after(); } },
+        options.map(([v, t]) => h('option', { value: v, selected: String(prefs[key]) === String(v) }, t)));
+      return h('label', null, label, s);
+    };
+    const toggleShort = (label, key, after) => h('label', { class: 'toggle' },
+      h('input', { type: 'checkbox', checked: !!prefs[key], onchange: (e) => { prefs[key] = e.target.checked; applyPrefs(); if (after) after(); } }),
+      h('span', null, label));
+
     const mic = h('select', { onchange: () => { prefs.mic = mic.value; applyPrefs(); if (V.channel) toast('Rejoin voice to use the new microphone.'); } }, h('option', { value: '' }, 'System default'));
-    body.append(h('h4', null, 'Voice'), h('label', null, 'Microphone', mic));
-    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-      navigator.mediaDevices.enumerateDevices().then((list) => {
-        list.filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default').forEach((d, i) =>
-          mic.append(h('option', { value: d.deviceId, selected: d.deviceId === prefs.mic }, d.label || 'Microphone ' + (i + 1))));
+    const cam = h('select', { onchange: () => { prefs.cam = cam.value; applyPrefs(); if (V.camWant) camStart(); } }, h('option', { value: '' }, 'System default'));
+    const camNote = h('p', { hidden: true }, 'Turn the camera on once to choose a camera.');
+    body.append(h('h4', null, 'Voice'), h('label', null, 'Microphone', mic),
+      pick('Voice quality', 'voiceQ', Object.entries(VOICE_Q).map(([k, v]) => [k, v[0]]), tuneAll),
+      toggleShort('Noise suppression', 'ns', applyMicSetting),
+      toggleShort('Echo cancellation', 'ec', applyMicSetting),
+      toggleShort('Automatic volume', 'agc', applyMicSetting),
+      h('h4', null, 'Video'), h('label', null, 'Camera', cam), camNote,
+      pick('Video call quality', 'camQ', Object.entries(CAM_Q).map(([k, v]) => [k, v.label]), applyCamQuality),
+      h('p', null, 'Your video is sent to each person in the call separately, so higher quality needs a faster upload.'),
+      h('h4', null, 'Screen share'),
+      pick('Screen share quality', 'screenQ', Object.entries(SCREEN_Q).map(([k, v]) => [k, v.label]), applyScreenQuality),
+      pick('Optimise for', 'screenHint', [['detail', 'Text and detail'], ['motion', 'Smooth motion']], applyScreenQuality),
+      toggleShort('Share computer sound', 'screenAudio'));
+    // Browsers only name cameras (and microphones) once their use was allowed, so
+    // the lists are filled again when that happens or a device is plugged in.
+    const fillSelect = (sel, devs, saved, word, savedText) => {
+      const opts = [h('option', { value: '' }, 'System default')];
+      devs.forEach((d, i) => opts.push(h('option', { value: d.deviceId }, d.label || word + ' ' + (i + 1))));
+      if (saved && !devs.some((d) => d.deviceId === saved)) opts.push(h('option', { value: saved }, savedText));
+      sel.replaceChildren(...opts);
+      sel.value = saved || '';
+    };
+    const md = navigator.mediaDevices;
+    const fillDevices = () => {
+      if (!md || !md.enumerateDevices) return;
+      md.enumerateDevices().then((list) => {
+        if (!body.isConnected) { if (stopDevices) stopDevices(); return; } // dialog removed without close()
+        fillSelect(mic, list.filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default'), prefs.mic, 'Microphone', 'Saved microphone');
+        const cams = list.filter((d) => d.kind === 'videoinput');
+        const named = cams.filter((d) => d.deviceId);
+        fillSelect(cam, named, prefs.cam, 'Camera', 'Saved camera');
+        camNote.hidden = !(cams.length && !named.length);
       }).catch(() => {});
-    }
+    };
+    fillDevices();
+    V.onDevices = fillDevices;
+    if (md && md.addEventListener) md.addEventListener('devicechange', fillDevices);
+    stopDevices = () => {
+      if (V.onDevices === fillDevices) V.onDevices = null;
+      if (md && md.removeEventListener) md.removeEventListener('devicechange', fillDevices);
+    };
 
     const oldP = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Current password' });
     const newP = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'New password (8 or more characters)' });
@@ -1001,7 +1132,7 @@ function prefsDialog() {
           try { await api('/api/password', { old: oldP.value, new: newP.value }); oldP.value = newP.value = ''; toast('Password changed. Other devices were signed out.'); }
           catch (ex) { toast(ex.message, true); }
         } }, 'Change password')));
-  });
+  }, { onClose: () => { if (stopDevices) stopDevices(); } });
 }
 
 // ---- voice --------------------------------------------------------------------
@@ -1020,13 +1151,16 @@ function explainSecure() {
   });
 }
 
+// Microphone processing from Settings.
+const micConstraints = () => ({ echoCancellation: !!prefs.ec, noiseSuppression: !!prefs.ns, autoGainControl: !!prefs.agc });
+
 async function voiceJoin(id) {
   if (V.channel === id || V.joining) return;
   if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) return explainSecure();
   if (V.channel) voiceLeave();
   V.joining = true;
   try {
-    const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    const audio = micConstraints();
     if (prefs.mic) audio.deviceId = { ideal: prefs.mic };
     V.stream = await navigator.mediaDevices.getUserMedia({ audio });
   } catch {
@@ -1045,44 +1179,139 @@ function voiceLeave() {
 
 function closePeer(uid, p) {
   try { p.pc.close(); } catch { /* already closed */ }
-  if (p.audio) { p.audio.srcObject = null; p.audio.remove(); }
-  V.peers.delete(uid); V.meters.delete(uid); V.speaking.delete(uid);
+  for (const a of [p.audio, p.sound]) if (a) { a.srcObject = null; a.remove(); }
+  p.audio = p.sound = p.camStream = p.screenStream = null;
+  dropMeter(uid);
+  V.peers.delete(uid); V.speaking.delete(uid);
+  // Also when the call view is hidden, so no video keeps a stream alive.
+  dropTile('u' + uid); dropTile('s' + uid);
 }
 
 function voiceTeardown() {
+  V.gen++;
   for (const [uid, p] of [...V.peers]) closePeer(uid, p);
+  for (const t of [V.cam, V.screen, V.screenAudio]) if (t) t.stop();
   if (V.stream) V.stream.getTracks().forEach((t) => t.stop());
+  V.cam = V.camStream = V.screen = V.screenAudio = V.screenStream = null;
+  V.camBusy = V.screenBusy = V.camWant = V.camAgain = false;
+  for (const k of [...V.tiles.keys()]) dropTile(k);
+  V.focus = null;
   clearInterval(V.timer);
   if (V.ctx) { V.ctx.close().catch(() => {}); V.ctx = null; }
   V.meters.clear(); V.speaking.clear();
   V.stream = null; V.channel = null; V.joining = false;
+  const wasStage = V.stage;
+  setStage(false);
+  // Back in the chat: show what arrived during the call, as openChannel would.
+  if (wasStage && S.ready && S.cur) { renderMessages(false); markRead(S.cur); }
   if (S.ready) { renderVoiceDock(); renderChannels(); renderMe(); }
 }
 
 function applyVoiceState() {
   if (V.stream) V.stream.getAudioTracks().forEach((t) => { t.enabled = !V.muted && !V.deaf; });
-  for (const p of V.peers.values()) if (p.audio) p.audio.muted = V.deaf;
-  if (V.channel) send({ t: 'voice_state', muted: V.muted || V.deaf, deaf: V.deaf });
-  renderMe();
+  // Deafen silences everything you hear, screen sound included. Mute leaves the camera alone.
+  for (const p of V.peers.values()) for (const a of [p.audio, p.sound]) if (a) a.muted = V.deaf;
+  if (V.channel) send({ t: 'voice_state', muted: V.muted || V.deaf, deaf: V.deaf, video: !!V.cam, screen: !!V.screen });
+  renderMe(); renderStage();
+}
+
+// While deafened the mic counts as muted, so one click turns sound and mic back on.
+function toggleMute() {
+  if (V.deaf) { V.deaf = false; V.muted = false; } else V.muted = !V.muted;
+  applyVoiceState();
+}
+
+// ---- media slots ----
+// Every connection has the same four transceivers in a fixed order, so
+// camera and screen can be turned on and off with replaceTrack, without
+// a new offer/answer. The slot is the transceiver's index.
+const SLOT_KIND = ['audio', 'video', 'video', 'audio']; // mic, camera, screen, screen sound
+function localTrack(slot) {
+  if (slot === 0) return V.stream ? V.stream.getAudioTracks()[0] || null : null;
+  return [null, V.cam, V.screen, V.screenAudio][slot] || null;
+}
+
+// Puts a local track (or nothing) on one slot for everyone in the call.
+function setSlot(slot, track) {
+  for (const p of V.peers.values()) {
+    const tr = p.pc.getTransceivers()[slot];
+    if (!tr) continue; // not negotiated yet; the answer picks up the current track
+    tr.sender.replaceTrack(track).then(() => tunePeer(p), () => {});
+  }
+}
+
+// Most bits per second (and frames) each slot may send, from Settings.
+function sendLimits(slot) {
+  if (slot === 0) return { br: (VOICE_Q[prefs.voiceQ] || VOICE_Q.standard)[1] };
+  if (slot === 1) return { br: camQ().br, fps: camQ().fps };
+  if (slot === 2) return { br: screenQ().br, fps: screenQ().fps };
+  return { br: 128000 }; // screen sound: music needs more than speech
+}
+
+// Applies the quality limits to one connection. Calls are chained per
+// connection, because overlapping setParameters calls reject each other.
+function tunePeer(p) {
+  p.tuning = (p.tuning || Promise.resolve()).then(() => tuneNow(p)).catch(() => {});
+}
+function tuneAll() { for (const p of V.peers.values()) tunePeer(p); }
+async function tuneNow(p) {
+  if (!p.pc.currentRemoteDescription || p.pc.signalingState === 'closed') return;
+  const trs = p.pc.getTransceivers();
+  for (let slot = 0; slot < 4 && slot < trs.length; slot++) {
+    const s = trs[slot].sender, lim = sendLimits(slot);
+    const fill = (prm) => {
+      for (const e of prm.encodings) { e.maxBitrate = lim.br; if (lim.fps) e.maxFramerate = lim.fps; }
+      return prm;
+    };
+    try {
+      const prm = s.getParameters();
+      if (!prm.encodings || !prm.encodings.length) continue;
+      fill(prm);
+      if (slot === 2) prm.degradationPreference = prefs.screenHint === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
+      try { await s.setParameters(prm); } catch (ex) {
+        // Some versions refuse degradationPreference; keep the bitrate anyway.
+        if (slot !== 2) throw ex;
+        const again = s.getParameters();
+        delete again.degradationPreference;
+        await s.setParameters(fill(again));
+      }
+    } catch { /* tuning is best effort */ }
+  }
 }
 
 function peer(uid, initiator) {
   let p = V.peers.get(uid);
   if (p) return p;
-  const pc = new RTCPeerConnection({ iceServers: S.ice.length ? [{ urls: S.ice }] : [] });
-  p = { pc, audio: null, queue: [], remote: false };
+  // max-bundle: all four slots share one connection, so only one set of
+  // network candidates is gathered and signalled (fewer server messages).
+  const pc = new RTCPeerConnection({ iceServers: S.ice.length ? [{ urls: S.ice }] : [], bundlePolicy: 'max-bundle' });
+  p = { pc, audio: null, sound: null, camStream: null, screenStream: null, queue: [], remote: false, tuning: null };
   V.peers.set(uid, p);
-  V.stream.getTracks().forEach((t) => pc.addTrack(t, V.stream));
+  if (initiator) {
+    // The stream label lets earlier Spot versions (which read e.streams[0]) still hear us.
+    SLOT_KIND.forEach((kind, slot) => pc.addTransceiver(localTrack(slot) || kind, { direction: 'sendrecv', streams: V.stream ? [V.stream] : [] }));
+  }
   pc.onicecandidate = (e) => { if (e.candidate) send({ t: 'signal', to: uid, data: { ice: e.candidate } }); };
   pc.ontrack = (e) => {
-    if (!p.audio) { p.audio = h('audio', { autoplay: true }); $('#audio').append(p.audio); }
-    p.audio.srcObject = e.streams[0];
-    p.audio.muted = V.deaf;
-    p.audio.play().catch(() => {});
-    meter(uid, e.streams[0]);
+    if (V.peers.get(uid) !== p) return;
+    const slot = pc.getTransceivers().indexOf(e.transceiver);
+    const stream = new MediaStream([e.track]);
+    if (slot === 0 || slot === 3) {
+      // Mic and screen sound each play through their own hidden audio element.
+      const key = slot === 0 ? 'audio' : 'sound';
+      if (!p[key]) { p[key] = h('audio', { autoplay: true }); $('#audio').append(p[key]); }
+      p[key].srcObject = stream;
+      p[key].muted = V.deaf;
+      p[key].play().catch(() => {});
+      if (slot === 0) meter(uid, stream);
+    } else if (slot === 1) p.camStream = stream;
+    else if (slot === 2) p.screenStream = stream;
+    renderStage();
   };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed' && V.peers.get(uid) === p) toast('Could not connect voice with ' + uname(uid) + '.', true);
+    if (V.peers.get(uid) !== p) return;
+    if (pc.connectionState === 'connected') tunePeer(p);
+    if (pc.connectionState === 'failed') toast('Could not connect voice with ' + uname(uid) + '.', true);
   };
   if (initiator) {
     pc.createOffer().then((o) => pc.setLocalDescription(o))
@@ -1093,13 +1322,27 @@ function peer(uid, initiator) {
 
 async function onSignal(m) {
   if (!V.channel || !V.stream) return;
-  const p = peer(m.from, false), d = m.data || {};
+  const d = m.data || {};
+  // A new offer from someone we already had a connection with means they
+  // rejoined (new window, or reconnected after a network drop) before the
+  // server dropped their old entry. Start over instead of reusing the old one.
+  if (d.sdp && d.sdp.type === 'offer') {
+    const old = V.peers.get(m.from);
+    if (old && (old.pc.remoteDescription || old.pc.signalingState !== 'stable')) closePeer(m.from, old);
+  }
+  const p = peer(m.from, false);
   try {
     if (d.sdp) {
       await p.pc.setRemoteDescription(d.sdp);
       p.remote = true;
       for (const c of p.queue.splice(0)) await p.pc.addIceCandidate(c).catch(() => {});
       if (d.sdp.type === 'offer') {
+        // The offer made the transceivers; send on all of them with whatever we have now.
+        await Promise.all(p.pc.getTransceivers().map((tr, slot) => {
+          tr.direction = 'sendrecv';
+          if (V.stream && tr.sender.setStreams) tr.sender.setStreams(V.stream);
+          return tr.sender.replaceTrack(slot < 4 ? localTrack(slot) : null).catch(() => {});
+        }));
         await p.pc.setLocalDescription(await p.pc.createAnswer());
         send({ t: 'signal', to: m.from, data: { sdp: p.pc.localDescription } });
       }
@@ -1109,14 +1352,309 @@ async function onSignal(m) {
   } catch { /* a failed peer shows up through connectionState */ }
 }
 
+// ---- camera and screen ----
+const CAM_ERR = 'Camera not available. Allow camera access, or check that no other program is using it.';
+function camConstraints(withDevice) {
+  const q = camQ();
+  const c = { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps } };
+  // exact: with "ideal", a camera that misses the size could lose to another one.
+  if (withDevice && prefs.cam) c.deviceId = { exact: prefs.cam };
+  return c;
+}
+// Screen sizes are upper limits: the picture is scaled down, never up.
+function screenConstraints() {
+  const q = screenQ();
+  return { width: { max: q.w }, height: { max: q.h }, frameRate: { ideal: q.fps, max: q.fps } };
+}
+
+// Turns the camera on, or restarts it with the chosen device when it is on.
+async function camStart() {
+  if (!V.channel) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast(CAM_ERR, true);
+  V.camWant = true;
+  // One camera opens at a time; a newer request (e.g. another device picked) runs after it.
+  if (V.camBusy) { V.camAgain = true; return; }
+  V.camBusy = true;
+  renderCallControls();
+  const gen = V.gen, cgen = ++V.camGen;
+  const open = (withDevice) => navigator.mediaDevices.getUserMedia({ video: camConstraints(withDevice) }).then((s) => s.getVideoTracks()[0] || null);
+  let track = null, failed = false;
+  try { track = await open(true); } catch (ex) {
+    // The saved camera is gone (unplugged): fall back to the default one.
+    if (prefs.cam && ex && (ex.name === 'OverconstrainedError' || ex.name === 'NotFoundError')) {
+      try { track = await open(false); } catch { failed = true; }
+    } else failed = true;
+  }
+  if (gen !== V.gen) { if (track) track.stop(); return; } // left the call meanwhile
+  V.camBusy = false;
+  const again = V.camAgain;
+  V.camAgain = false;
+  // Turned off (or started again) while it was opening.
+  if (cgen !== V.camGen || !V.camWant) {
+    if (track) track.stop();
+    if (again && V.camWant) camStart();
+    return;
+  }
+  if (!track) {
+    if (failed && V.cam) {
+      // A switch to another camera failed: the old one stays on, so show that one in Settings.
+      toast(CAM_ERR + ' Your previous camera stays on.', true);
+      prefs.cam = (V.cam.getSettings && V.cam.getSettings().deviceId) || '';
+      applyPrefs();
+      if (V.onDevices) V.onDevices();
+    } else {
+      if (failed) toast(CAM_ERR, true);
+      V.camWant = !!V.cam;
+      renderCallControls();
+    }
+    if (again && V.camWant) camStart();
+    return;
+  }
+  const old = V.cam;
+  V.cam = track; V.camStream = new MediaStream([track]);
+  track.onended = () => { if (V.cam === track) camStop(); }; // unplugged
+  setSlot(1, track);
+  if (old) old.stop();
+  applyVoiceState();
+  if (V.onDevices) V.onDevices(); // camera names are readable now
+  if (again) camStart();
+}
+function camStop() {
+  V.camWant = false; V.camAgain = false;
+  V.camGen++; // a camera still opening is dropped when it arrives
+  if (!V.cam) return renderCallControls();
+  V.cam.stop();
+  V.cam = V.camStream = null;
+  setSlot(1, null);
+  applyVoiceState();
+}
+// camWant, not V.cam: a click while the camera is still opening cancels it.
+function camToggle() { if (V.camWant) camStop(); else camStart(); }
+
+// Must run straight from a click: browsers only open the picker for a user gesture.
+function screenToggle() {
+  if (V.screen) return screenStop();
+  if (!V.channel || V.screenBusy) return;
+  const md = navigator.mediaDevices;
+  if (!md || !md.getDisplayMedia) return toast('Screen sharing is not available here.', true);
+  V.screenBusy = true;
+  const gen = V.gen;
+  // restrictOwnAudio keeps the call's own voices out of the shared sound where supported.
+  const audio = prefs.screenAudio ? { restrictOwnAudio: true } : false;
+  md.getDisplayMedia({ video: screenConstraints(), audio }).then((stream) => {
+    const vt = stream.getVideoTracks()[0];
+    let at = stream.getAudioTracks()[0] || null;
+    if (gen !== V.gen || !vt) { stream.getTracks().forEach((t) => t.stop()); return; }
+    V.screenBusy = false;
+    // Whole-screen sound also records the call voices this PC plays. Unless the
+    // browser confirms it left them out, others would hear themselves back,
+    // so then only tab and window sound is sent.
+    if (at) {
+      const surface = (vt.getSettings && vt.getSettings().displaySurface) || '';
+      const kept = (md.getSupportedConstraints && md.getSupportedConstraints().restrictOwnAudio)
+        && at.getSettings && at.getSettings().restrictOwnAudio === true;
+      if (!kept && surface !== 'browser' && surface !== 'window') {
+        at.stop(); at = null;
+        toast('Computer sound is only shared from a tab or window here.');
+      }
+    }
+    vt.contentHint = prefs.screenHint === 'motion' ? 'motion' : 'detail';
+    if (at) at.contentHint = 'music';
+    V.screen = vt; V.screenAudio = at; V.screenStream = new MediaStream([vt]);
+    // Stopped from the browser's or system's own "Stop sharing" control.
+    vt.onended = () => { if (V.screen === vt) screenStop(); };
+    setSlot(2, vt); setSlot(3, at);
+    applyVoiceState();
+  }, (ex) => {
+    if (gen === V.gen) V.screenBusy = false;
+    // NotAllowedError: the picker was cancelled, which is not an error to the user.
+    if (ex && ex.name !== 'NotAllowedError' && ex.name !== 'AbortError') toast('Could not share the screen.', true);
+  });
+}
+function screenStop() {
+  if (!V.screen) return;
+  for (const t of [V.screen, V.screenAudio]) if (t) t.stop();
+  V.screen = V.screenAudio = V.screenStream = null;
+  setSlot(2, null); setSlot(3, null);
+  applyVoiceState();
+}
+
+// ---- live setting changes ----
+function applyMicSetting() {
+  const t = V.stream && V.stream.getAudioTracks()[0];
+  if (!t) return;
+  const want = micConstraints();
+  const fail = () => toast('Rejoin voice to use the new setting.');
+  if (!t.applyConstraints) return fail();
+  t.applyConstraints(want).then(() => {
+    // Some versions accept the change but quietly keep the old processing.
+    const got = t.getSettings ? t.getSettings() : {};
+    if (Object.keys(want).some((k) => k in got && got[k] !== want[k])) fail();
+  }, fail);
+}
+function applyCamQuality() {
+  if (V.cam) V.cam.applyConstraints(camConstraints(false)).catch(() => {});
+  tuneAll();
+}
+function applyScreenQuality() {
+  if (V.screen) {
+    V.screen.contentHint = prefs.screenHint === 'motion' ? 'motion' : 'detail';
+    V.screen.applyConstraints(screenConstraints()).catch(() => {});
+  }
+  tuneAll();
+}
+
+// ---- call view (stage) ----
+// Shows the call view in place of the chat, or the chat again.
+function setStage(on) {
+  on = !!(on && V.channel);
+  V.stage = on;
+  $('#call').hidden = !on;
+  $('#chat').hidden = on;
+}
+function showStage(on) {
+  setStage(on);
+  if (V.stage) $('#app').classList.remove('show-side');
+  renderChannels(); renderStage();
+}
+
+function dropTile(k) {
+  const t = V.tiles.get(k);
+  if (!t) return;
+  if (document.fullscreenElement === t.el) document.exitFullscreen().catch(() => {});
+  t.video.srcObject = null;
+  t.el.remove();
+  V.tiles.delete(k);
+  if (V.focus === k) V.focus = null;
+}
+
+// Moving a tile in the page ends its full screen, so a full-screen tile ignores this.
+function toggleFocus(k) {
+  const t = V.tiles.get(k);
+  if (t && document.fullscreenElement === t.el) return;
+  V.focus = V.focus === k ? null : k;
+  renderStage();
+}
+
+function fullscreen(el) {
+  if (document.fullscreenElement === el) document.exitFullscreen().catch(() => {});
+  else if (el.requestFullscreen) el.requestFullscreen().catch(() => toast('Full screen is not available here.'));
+}
+
+// Creates a tile once and then only updates it, so its video never restarts.
+function tile(k, uid, f) {
+  const screen = k[0] === 's', mine = uid === S.me;
+  let t = V.tiles.get(k);
+  if (!t) {
+    const el = h('div', { class: 'tile' + (screen ? ' screen' : ''), tabIndex: 0, role: 'button',
+      onclick: () => { if (document.fullscreenElement !== el) toggleFocus(k); },
+      onkeydown: (e) => { if (e.target === el && document.fullscreenElement !== el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleFocus(k); } } });
+    if (!screen) el.dataset.vu = uid; // speaking ring, same as the channel list
+    const video = h('video', { autoplay: true, playsInline: true, muted: true });
+    video.muted = true; // sound plays through the audio elements
+    const av = h('div', { class: 'tile-av' });
+    const label = h('div', { class: 'tile-label' });
+    el.append(video, av, label);
+    if (screen) {
+      el.append(h('button', { class: 'ibtn fs', type: 'button', title: 'Full screen', 'aria-label': 'Full screen',
+        onclick: (e) => { e.stopPropagation(); fullscreen(el); } }, icon('fullscreen', 16)));
+    }
+    t = { el, video, av, label, key: '' };
+    V.tiles.set(k, t);
+  }
+  const p = V.peers.get(uid);
+  const stream = screen ? (mine ? V.screenStream : p && p.screenStream)
+    : f.video ? (mine ? V.camStream : p && p.camStream) : null;
+  if (t.video.srcObject !== (stream || null)) {
+    t.video.srcObject = stream || null;
+    if (stream) t.video.play().catch(() => {});
+  }
+  t.video.hidden = !stream;
+  t.av.hidden = !!stream;
+  const name = uname(uid);
+  const u = S.users.get(uid);
+  // Only rebuild the label and avatar when something in them changed.
+  const key = [name, u ? u.id : 0, f.muted, f.deaf].join('|');
+  if (t.key !== key) {
+    t.key = key;
+    t.av.replaceChildren(avatar(u));
+    t.label.replaceChildren(h('span', null, screen ? name + '’s screen' : name),
+      (!screen && (f.deaf ? icon('headOff', 14) : f.muted && icon('micOff', 14))) || '');
+    t.el.setAttribute('aria-label', (screen ? name + '’s screen' : name) + '. Click to enlarge.');
+  }
+  t.el.classList.toggle('mirror', mine && !screen);
+  t.el.classList.toggle('speaking', !screen && V.speaking.has(uid));
+  return t;
+}
+
+function renderStage() {
+  if (!V.stage || !V.channel) return;
+  const c = channel(V.channel);
+  const list = S.voice.filter((v) => v.channel === V.channel).sort(byUser);
+  $('#callMark').replaceChildren(icon('volume', 20));
+  $('#callName').textContent = c ? c.name : 'Voice';
+  $('#callCount').textContent = list.length === 1 ? '1 person' : list.length + ' people';
+  // Your own camera and screen use local state, so they show at once.
+  const flags = (v) => (v.user === S.me ? Object.assign({}, v, { video: !!V.cam, screen: !!V.screen }) : v);
+  const want = [];
+  for (const v of list) want.push(['u' + v.user, v.user, flags(v)]);
+  for (const v of list) if (flags(v).screen) want.push(['s' + v.user, v.user, flags(v)]);
+  const keys = new Set(want.map((w) => w[0]));
+  for (const k of [...V.tiles.keys()]) if (!keys.has(k)) dropTile(k);
+  if (V.focus && !keys.has(V.focus)) V.focus = null;
+
+  const big = $('#stageFocus'), grid = $('#stageTiles');
+  big.hidden = !V.focus;
+  grid.classList.toggle('strip', !!V.focus);
+  // Moving the focused element out of its place drops keyboard focus; put it back after.
+  const had = document.activeElement;
+  let i = 0;
+  for (const [k, uid, f] of want) {
+    const t = tile(k, uid, f);
+    t.el.classList.toggle('big', k === V.focus);
+    if (k === V.focus) { if (t.el.parentNode !== big) { big.append(t.el); t.video.play().catch(() => {}); } continue; }
+    // Move a tile only when it is out of place; moving restarts nothing but costs layout.
+    if (grid.children[i] !== t.el) grid.insertBefore(t.el, grid.children[i] || null);
+    i++;
+  }
+  grid.hidden = !!V.focus && i === 0; // no empty strip under a lone large tile
+  if (had && had !== document.activeElement && had.isConnected && had.classList.contains('tile')) had.focus({ preventScroll: true });
+  $('#stageHint').hidden = list.length > 1;
+  fitGrid();
+}
+
+// Picks the column count that makes 16:9 tiles as large as possible.
+function fitGrid() {
+  const grid = $('#stageTiles');
+  if (!V.stage || V.focus) { grid.style.gridTemplateColumns = ''; return; }
+  const n = grid.children.length, W = grid.clientWidth, H = grid.clientHeight, gap = 10;
+  if (!n || !W || !H) return;
+  let best = 0, cols = 1;
+  for (let c = 1; c <= n; c++) {
+    const r = Math.ceil(n / c);
+    const w = Math.min((W - (c - 1) * gap) / c, ((H - (r - 1) * gap) / r) * 16 / 9);
+    if (w > best) { best = w; cols = c; }
+  }
+  grid.style.gridTemplateColumns = 'repeat(' + cols + ', ' + Math.max(140, Math.floor(best)) + 'px)';
+}
+
 function meter(uid, stream) {
+  dropMeter(uid);
   try {
     V.ctx = V.ctx || new (window.AudioContext || window.webkitAudioContext)();
     const an = V.ctx.createAnalyser();
     an.fftSize = 512;
-    V.ctx.createMediaStreamSource(stream).connect(an);
-    V.meters.set(uid, { an, buf: new Uint8Array(an.fftSize) });
+    const src = V.ctx.createMediaStreamSource(stream);
+    src.connect(an);
+    V.meters.set(uid, { an, src, buf: new Uint8Array(an.fftSize) });
   } catch { /* speaking rings are optional */ }
+}
+// Connected audio nodes keep running until disconnected, so free them per person.
+function dropMeter(uid) {
+  const m = V.meters.get(uid);
+  if (!m) return;
+  try { m.src.disconnect(); m.an.disconnect(); } catch { /* already gone */ }
+  V.meters.delete(uid);
 }
 function sampleMeters() {
   for (const [uid, m] of V.meters) {
@@ -1126,8 +1664,8 @@ function sampleMeters() {
     const loud = Math.sqrt(sum / m.buf.length) > 0.035 && !(uid === S.me && (V.muted || V.deaf));
     if (loud === V.speaking.has(uid)) continue;
     if (loud) V.speaking.add(uid); else V.speaking.delete(uid);
-    const row = document.querySelector('[data-vu="' + uid + '"]');
-    if (row) row.classList.toggle('speaking', loud);
+    // The channel list row and the call tile both carry data-vu.
+    for (const el of document.querySelectorAll('[data-vu="' + uid + '"]')) el.classList.toggle('speaking', loud);
   }
 }
 
@@ -1154,6 +1692,32 @@ function wire() {
   $('#sendBtn').append(icon('send'));
   $('#membersBtn').append(icon('users'));
   $('#openSide').append(icon('menu'));
+  $('#openSide2').append(icon('menu'));
+
+  // Call buttons: the stage's control bar and the sidebar's voice dock.
+  const cbtn = (cls, onclick) => h('button', { class: cls, type: 'button', onclick });
+  CTRL.mic = cbtn('cbtn', toggleMute);
+  CTRL.cam = cbtn('cbtn', camToggle);
+  CTRL.screen = cbtn('cbtn', screenToggle);
+  const leave = cbtn('cbtn leave', voiceLeave);
+  setBtn(leave, 'leave', 'Leave call');
+  $('#callBar').append(CTRL.mic, CTRL.cam, CTRL.screen, leave);
+  CTRL.dockName = h('span');
+  CTRL.dockCam = cbtn('ibtn', camToggle);
+  CTRL.dockScreen = cbtn('ibtn', screenToggle);
+  const dockLeave = cbtn('ibtn on', voiceLeave);
+  setBtn(dockLeave, 'leave', 'Leave voice');
+  $('#voiceDock').append(
+    h('button', { class: 'dock-title grow', type: 'button', title: 'Open call', onclick: () => showStage(true) }, h('b', null, 'Voice connected'), CTRL.dockName),
+    CTRL.dockCam, CTRL.dockScreen, dockLeave);
+  renderCallControls();
+  $('#showChat').onclick = () => openChannel(S.cur);
+  if (window.ResizeObserver) new ResizeObserver(() => fitGrid()).observe($('#stageTiles'));
+  document.addEventListener('keydown', (e) => {
+    // Escape leaves focus mode, unless a dialog is open (it closes that instead).
+    // In full screen, Escape only leaves full screen.
+    if (e.key === 'Escape' && V.stage && V.focus && !document.fullscreenElement && !$('#layer').children.length) { V.focus = null; renderStage(); }
+  });
 
   $('#tabLogin').onclick = () => setAuthMode('login');
   $('#tabRegister').onclick = () => setAuthMode('register');
@@ -1162,18 +1726,20 @@ function wire() {
 
   $('#serverBtn').onclick = serverDialog;
   $('#prefsBtn').onclick = prefsDialog;
-  $('#micBtn').onclick = () => { V.muted = !V.muted; if (!V.muted) V.deaf = false; applyVoiceState(); };
+  $('#micBtn').onclick = toggleMute;
   $('#deafBtn').onclick = () => { V.deaf = !V.deaf; applyVoiceState(); };
   $('#membersBtn').onclick = () => {
     // Same breakpoint as the .show-members rule in style.css.
     if (matchMedia('(max-width: 880px)').matches) $('#app').classList.toggle('show-members');
     else { prefs.members = !prefs.members; applyPrefs(); }
   };
-  $('#openSide').onclick = () => $('#app').classList.toggle('show-side');
-  $('#chat').addEventListener('click', (e) => {
-    if (!e.target.closest('#openSide')) $('#app').classList.remove('show-side');
-    if (!e.target.closest('#membersBtn')) $('#app').classList.remove('show-members');
-  });
+  $('#openSide').onclick = $('#openSide2').onclick = () => $('#app').classList.toggle('show-side');
+  for (const pane of [$('#chat'), $('#call')]) {
+    pane.addEventListener('click', (e) => {
+      if (!e.target.closest('#openSide, #openSide2')) $('#app').classList.remove('show-side');
+      if (!e.target.closest('#membersBtn')) $('#app').classList.remove('show-members');
+    });
+  }
 
   const input = $('#input');
   $('#composer').onsubmit = (e) => { e.preventDefault(); sendMessage(); };
@@ -1222,7 +1788,7 @@ function wire() {
     if (box.scrollTop < 120 && S.cur) loadHistory(S.cur, true);
     if (nearBottom() && document.hasFocus() && isUnread(S.cur)) { markRead(S.cur); renderChannels(); }
   });
-  window.addEventListener('focus', () => { if (S.cur && nearBottom()) { markRead(S.cur); renderChannels(); } });
+  window.addEventListener('focus', () => { if (S.cur && !V.stage && nearBottom()) { markRead(S.cur); renderChannels(); } });
   window.addEventListener('beforeunload', () => { if (V.channel) send({ t: 'voice_leave' }); });
 }
 
