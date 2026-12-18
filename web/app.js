@@ -199,7 +199,7 @@ const S = {
   token: LS.get('token', null), ws: null, retry: 500, retryTimer: 0, pingTimer: 0,
   me: 0, server: { name: 'Spot' }, users: new Map(), online: new Set(),
   channels: [], last: {}, read: {}, mentions: {}, cur: null, msgs: new Map(),
-  voice: [], ice: [], maxUpload: 25, httpsPort: null, port: 7777, lanIp: null,
+  voice: [], ice: [], turn: null, maxUpload: 25, httpsPort: null, port: 7777, lanIp: null,
   pending: [], replyTo: null, draft: null, typing: new Map(), rid: 1, waiting: new Map(), ready: false,
 };
 const V = {
@@ -363,6 +363,16 @@ async function savePicture(blob) {
   return data;
 }
 
+// Where calls look for a way through. The host's call relay is used when two
+// PCs cannot reach each other directly; a member who joined with the invite
+// code reaches it at this page's own address (the invite tunnel).
+function iceServers() {
+  const list = [];
+  if (S.ice.length) list.push({ urls: S.ice });
+  if (S.turn) list.push({ urls: S.turn.urls.replace('{page}', location.host), username: S.turn.username, credential: S.turn.credential });
+  return list;
+}
+
 // ---- sign in ----------------------------------------------------------------
 let authMode = 'login';
 function setAuthMode(mode) {
@@ -480,7 +490,7 @@ const ON = {
     S.online = new Set(m.online);
     S.channels = m.channels; S.last = {};
     for (const [k, v] of Object.entries(m.last)) S.last[k] = v;
-    S.voice = m.voice; S.ice = m.ice || [];
+    S.voice = m.voice; S.ice = m.ice || []; S.turn = m.turn || null;
     S.maxUpload = m.max_upload_mb; S.httpsPort = m.https_port; S.port = m.port; S.lanIp = m.lan_ip; S.invite = m.invite;
     S.read = LS.get('read.' + S.me, {});
     S.msgs.clear(); S.mentionRe = null;
@@ -609,6 +619,7 @@ const ON = {
     showStage(true);
   },
   voice_moved() { voiceTeardown(); toast('Voice moved to your other window.'); },
+  voice_kicked() { voiceTeardown(); toast('An admin disconnected you from voice.', true); },
   signal(m) { onSignal(m); },
 };
 
@@ -1952,7 +1963,9 @@ function openPop(uid, anchor) {
     h('div', { class: 'pop-vol' }, h('span', null, 'Volume'), reset, num),
     slider,
     h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Mute for me'), h('small', null, 'Only you stop hearing them.')), forMe),
-    all && h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Mute for everyone'), h('small', null, 'Nobody hears them until an admin turns this off.')), all));
+    all && h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Mute for everyone'), h('small', null, 'Nobody hears them until an admin turns this off.')), all),
+    all && h('div', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Disconnect'), h('small', null, 'Takes them out of the voice channel. They can join again.')),
+      h('button', { class: 'btn danger', type: 'button', onclick: () => { closePop(); voiceKick(uid); } }, 'Disconnect')));
   const layer = $('#layer');
   layer.append(el);
   // Beside the anchor where there is room, and always inside the window.
@@ -2406,6 +2419,9 @@ function toggleMute() {
 
 // Staff: mute or unmute someone for the whole server (the server checks the rank again).
 const canServerMute = (uid) => { const u = S.users.get(uid); return !!u && uid !== S.me && staff() && rank(me()) > rank(u); };
+function voiceKick(uid) {
+  if (!send({ t: 'voice_kick', user: uid })) toast('Not connected.', true);
+}
 function serverMute(uid, muted) {
   if (!send({ t: 'voice_mute', user: uid, muted: !!muted })) toast('Not connected.', true);
 }
@@ -2473,7 +2489,7 @@ function peer(uid, initiator) {
   if (p) return p;
   // max-bundle: all four slots share one connection, so only one set of
   // network candidates is gathered and signalled (fewer server messages).
-  const pc = new RTCPeerConnection({ iceServers: S.ice.length ? [{ urls: S.ice }] : [], bundlePolicy: 'max-bundle' });
+  const pc = new RTCPeerConnection({ iceServers: iceServers(), bundlePolicy: 'max-bundle' });
   p = { pc, audio: null, sound: null, camStream: null, screenStream: null, queue: [], remote: false, tuning: null };
   V.peers.set(uid, p);
   if (initiator) {
@@ -2853,7 +2869,8 @@ async function peerStats(uid, p) {
         jitter: s.jitter };
     } else if (s.type === 'outbound-rtp' && slot != null) {
       out.out[slot] = { w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond,
-        bps: perSec(uid + '|out' + slot + '|b', (s.bytesSent || 0) * 8, s.timestamp) };
+        bps: perSec(uid + '|out' + slot + '|b', (s.bytesSent || 0) * 8, s.timestamp),
+        why: s.qualityLimitationReason };
     } else if (s.type === 'remote-inbound-rtp') {
       const sl = [...r.values()].find((o) => o.id === s.localId);
       const k = sl ? slotOf.get(String(sl.mid)) : null;
@@ -2877,6 +2894,8 @@ function statsLines(v) {
   lines.push([span('loss ' + (v.loss != null ? v.loss.toFixed(1) + '%' : '–'), grade(v.loss, 1, 5)), ' · ',
     span('jitter ' + (v.jitter != null ? Math.round(v.jitter * 1000) + ' ms' : '–'), grade(v.jitter != null ? v.jitter * 1000 : null, 30, 60)),
     ' · ', span(v.relay == null ? '…' : v.relay ? 'relay' : 'direct', v.relay ? 'warn' : 'ok')]);
+  // What the browser says is holding your picture back.
+  if (v.why) lines.push([span('held back by ' + (v.why === 'cpu' ? 'this PC\'s processor' : v.why === 'bandwidth' ? 'upload speed' : v.why), 'warn')]);
   return lines.map((parts) => h('div', null, ...parts));
 }
 async function statsTick() {
@@ -2908,7 +2927,9 @@ async function statsTick() {
         const ao = outs.map((s) => s.out[aslot]).filter(Boolean);
         const rl = outs.map((s) => s.remoteLoss[showVideo ? vslot : aslot]).filter(Boolean);
         const best = vo.reduce((a, b) => ((b.fps || 0) > (a.fps || 0) ? b : a), vo[0] || null);
+        const whys = vo.map((x) => x.why).filter((x) => x && x !== 'none');
         v = { w: best && best.w, h: best && best.h, fps: best && best.fps,
+          why: whys.includes('cpu') ? 'cpu' : whys[0] || null,
           want: showVideo ? (screen ? prefs.screenFps : prefs.camFps) : null,
           bps: [...vo, ...ao].reduce((a, b) => a + (b.bps || 0), 0),
           rtt: avg(outs.map((s) => s.rtt).filter((x) => x != null)),

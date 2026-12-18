@@ -232,6 +232,15 @@ struct Download {
 const LINK_QUESTION: &str = "Join this Spot server?\n\nYou opened an invite link. Spot will open the server it leads to \
     (and leave the server you have open now).\n\nOnly join if you trust the person who sent the link.";
 
+/// The web view's options. The first two are wry's own defaults. The rest
+/// keep calls and screen sharing at full speed while Spot is minimised, in
+/// the tray or behind a game: otherwise the browser treats the window as
+/// "in the background" and slows its work down.
+#[cfg(windows)]
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+    --autoplay-policy=no-user-gesture-required \
+    --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
 /// At most this many files are saved at the same time.
 const MAX_DOWNLOADS: usize = 8;
 /// After "No", a joined server cannot ask about a download for this long.
@@ -616,7 +625,7 @@ impl Shell {
         // window gets a fresh one (same folder: sign-ins are kept).
         self.ctx = WebContext::new(Some(self.data.join("webview")));
 
-        let webview = WebViewBuilder::new_with_web_context(&mut self.ctx)
+        let builder = WebViewBuilder::new_with_web_context(&mut self.ctx)
             .with_custom_protocol("ma".into(), |_id, req| {
                 let (mime, body): (&str, &'static [u8]) = if req.uri().path() == "/wordmark.png" {
                     ("image/png", WORDMARK)
@@ -787,8 +796,13 @@ impl Shell {
                     _ => PermissionResponse::Default,
                 }
             })
-            .build(&window)
-            .map_err(|e| e.to_string())?;
+            ;
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            builder.with_additional_browser_args(BROWSER_ARGS)
+        };
+        let webview = builder.build(&window).map_err(|e| e.to_string())?;
 
         self.win = Some((webview, window));
         Ok(())
@@ -806,8 +820,20 @@ impl Shell {
             Some(app) => format!("{}/", app.local_url()),
             None => HOME.to_string(),
         };
-        if let Err(e) = self.create_window(target, &url) {
-            self.log(&format!("could not open the window: {e}"));
+        // Right after an update the old copy's web view may still be closing,
+        // and it was started with other options: try again for a few seconds.
+        for attempt in 1.. {
+            match self.create_window(target, &url) {
+                Ok(()) => break,
+                Err(e) if attempt < 12 => {
+                    self.log(&format!("could not open the window yet: {e}"));
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(e) => {
+                    self.log(&format!("could not open the window: {e}"));
+                    break;
+                }
+            }
         }
     }
 

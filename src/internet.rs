@@ -23,6 +23,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 const ALPN: &[u8] = b"ma-servers/1";
@@ -62,7 +63,9 @@ pub struct Host {
 }
 
 impl Host {
-    pub async fn start(data_dir: &Path, port: u16) -> Res<Host> {
+    /// `turn` is the call relay's port: connections that speak TURN
+    /// instead of HTTP go there (see turn.rs).
+    pub async fn start(data_dir: &Path, port: u16, turn: Option<u16>) -> Res<Host> {
         let endpoint = builder()
             .secret_key(load_key(data_dir))
             .alpns(vec![ALPN.to_vec()])
@@ -82,9 +85,24 @@ impl Host {
                     let b = conn.remote_id();
                     let b = b.as_bytes();
                     let from = Ipv4Addr::new(127, 1 + b[0] % 254, b[1], 1 + b[2] % 254);
-                    while let Ok((send, recv)) = conn.accept_bi().await {
+                    while let Ok((send, mut recv)) = conn.accept_bi().await {
                         tokio::spawn(async move {
-                            if let Ok(mut tcp) = connect_local(from, port).await {
+                            // The joining PC passes on whatever connects to
+                            // its local port: the page (HTTP) and the call
+                            // relay (TURN) both arrive here. A TURN message
+                            // starts with 0x00 or 0x01, HTTP with a letter.
+                            let mut first = [0u8; 1];
+                            let Some(Some(1)) = tokio::time::timeout(Duration::from_secs(60), recv.read(&mut first)).await.ok().map(|r| r.ok().flatten()) else {
+                                return;
+                            };
+                            let to = match turn {
+                                Some(t) if first[0] < 0x40 => t,
+                                _ => port,
+                            };
+                            if let Ok(mut tcp) = connect_local(from, to).await {
+                                if tcp.write_all(&first).await.is_err() {
+                                    return;
+                                }
                                 let mut remote = tokio::io::join(recv, send);
                                 let _ = tokio::io::copy_bidirectional(&mut tcp, &mut remote).await;
                             }

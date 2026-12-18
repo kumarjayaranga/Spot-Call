@@ -4,6 +4,7 @@
 mod api;
 pub mod internet;
 pub mod store;
+mod turn;
 mod tls;
 pub mod util;
 mod ws;
@@ -97,6 +98,8 @@ pub struct App {
     pub https_on: bool,
     /// Internet joining, when it is switched on and could start.
     pub internet: Option<internet::Host>,
+    /// The call relay (see turn.rs).
+    pub turn: Option<turn::Turn>,
     limiter: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     reg_lock: Mutex<()>,
     /// Unsent uploads per user: (file id, size). Kept in memory only.
@@ -311,8 +314,17 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         None => None,
     };
 
+    // The call relay, for when members' PCs cannot reach each other directly.
+    let turn = match turn::start().await {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("The call relay could not start: {e}");
+            None
+        }
+    };
+
     let internet = if cfg.internet {
-        match internet::Host::start(&cfg.data_dir, cfg.port).await {
+        match internet::Host::start(&cfg.data_dir, cfg.port, turn.as_ref().map(|t| t.port)).await {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("{e}");
@@ -337,6 +349,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         next_conn: AtomicU64::new(1),
         https_on: tls.is_some(),
         internet,
+        turn,
         limiter: Mutex::new(HashMap::new()),
         reg_lock: Mutex::new(()),
         pending: Mutex::new(HashMap::new()),

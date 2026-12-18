@@ -4,12 +4,13 @@
 use crate::store::{Message as ChatMessage, ReplyRef, Role, User};
 use crate::{util, App, Conn, Voice};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -73,6 +74,8 @@ enum In {
     },
     /// Server mute: staff silence someone for the whole server.
     VoiceMute { user: u64, muted: bool },
+    /// Staff take someone out of the voice channel they are in.
+    VoiceKick { user: u64 },
     Signal { to: u64, data: Value },
 }
 
@@ -109,13 +112,17 @@ impl Bucket {
     }
 }
 
-pub async fn handler(ws: WebSocketUpgrade, State(app): State<Arc<App>>) -> Response {
+pub async fn handler(
+    ws: WebSocketUpgrade,
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
     ws.max_message_size(128 * 1024)
         .max_frame_size(128 * 1024)
-        .on_upgrade(move |socket| run(socket, app))
+        .on_upgrade(move |socket| run(socket, app, addr))
 }
 
-async fn run(socket: WebSocket, app: Arc<App>) {
+async fn run(socket: WebSocket, app: Arc<App>, addr: SocketAddr) {
     let (mut sink, mut stream) = socket.split();
 
     // The first frame must be the login token. It is sent inside the socket
@@ -155,7 +162,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
     if first {
         app.send_all(&json!({ "t": "presence", "user": uid, "online": true }));
     }
-    let hello = tokio::task::block_in_place(|| ready(&app, &user));
+    let hello = tokio::task::block_in_place(|| ready(&app, &user, addr));
     app.send_conn(conn, &hello);
 
     // Writer: ends when the connection is removed from `conns` (which drops
@@ -213,7 +220,24 @@ async fn run(socket: WebSocket, app: Arc<App>) {
 }
 
 /// Everything a client needs to draw the interface after connecting.
-fn ready(app: &App, me: &User) -> Value {
+/// How this client reaches the call relay, if it can.
+fn turn_for(app: &App, addr: SocketAddr) -> Option<Value> {
+    let t = app.turn.as_ref()?;
+    let url = match addr.ip() {
+        // The host PC itself.
+        ip if ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || ip == IpAddr::V6(Ipv6Addr::LOCALHOST) => {
+            format!("turn:127.0.0.1:{}?transport=tcp", t.port)
+        }
+        // A member through the invite-code tunnel: the relay is reached at
+        // the page's own address on their PC (the page fills it in).
+        IpAddr::V4(ip) if ip.is_loopback() && app.internet.is_some() => "turn:{page}?transport=tcp".to_string(),
+        // On the local network, calls connect directly.
+        _ => return None,
+    };
+    Some(json!({ "urls": url, "username": t.user, "credential": t.pass }))
+}
+
+fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
     let users: Vec<Value> = app.users.read().unwrap().values().map(App::public_user).collect();
     let channels = app.channels.read().unwrap().clone();
     let mut last = HashMap::new();
@@ -230,6 +254,7 @@ fn ready(app: &App, me: &User) -> Value {
         "last": last,
         "voice": app.voice_list(),
         "ice": app.cfg.ice,
+        "turn": turn_for(app, addr),
         "max_upload_mb": app.cfg.max_upload_mb,
         "https_port": if app.https_on { app.cfg.https_port } else { None },
         "port": app.cfg.port,
@@ -627,6 +652,23 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 }
             };
             if changed {
+                app.broadcast_voice();
+            }
+        }
+        // Disconnect from voice: the same rule as server mute. They can join
+        // again; banning is how someone is kept out.
+        In::VoiceKick { user } => {
+            let refuse = || "You cannot disconnect that person.".to_string();
+            if me.role.rank() < Role::Admin.rank() {
+                return Err(refuse());
+            }
+            let target = app.user(user).ok_or_else(refuse)?;
+            if target.role.rank() >= me.role.rank() {
+                return Err(refuse());
+            }
+            let gone = app.voice.lock().unwrap().remove(&user);
+            if let Some(v) = gone {
+                app.send_conn(v.conn, &json!({ "t": "voice_kicked" }));
                 app.broadcast_voice();
             }
         }
