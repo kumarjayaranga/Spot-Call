@@ -46,6 +46,9 @@ enum In {
         rid: u64,
     },
     Typing { channel: u64 },
+    /// Throw away uploads that will not be sent after all (the person
+    /// removed them from the message box).
+    UploadDrop { files: Vec<String> },
     ChannelCreate { name: String, kind: String },
     ChannelUpdate {
         id: u64,
@@ -68,6 +71,8 @@ enum In {
         #[serde(default)]
         screen: bool,
     },
+    /// Server mute: staff silence someone for the whole server.
+    VoiceMute { user: u64, muted: bool },
     Signal { to: u64, data: Value },
 }
 
@@ -398,6 +403,21 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 app.send_all(&json!({ "t": "typing", "channel": channel, "user": me.id }));
             }
         }
+        // Only the sender's own uploads that are not in a message. The
+        // store checks that once more while it forgets them, so a message
+        // sent at the same moment from another window keeps its files.
+        In::UploadDrop { files } => {
+            if files.len() > 10 {
+                return Err("Remove at most 10 uploads at a time.".into());
+            }
+            let mine = app.uploads_of(me.id, &files);
+            if !mine.is_empty() {
+                let unused = app.store.drop_unused_files(&mine).map_err(db)?;
+                remove_uploads(app, &unused);
+                // Those that are in a message after all no longer count either.
+                app.uploads_done(&mine);
+            }
+        }
 
         // ---- channels -------------------------------------------------------
         In::ChannelCreate { name, kind } => {
@@ -488,6 +508,11 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 next
             };
             app.send_all(&json!({ "t": "user", "user": App::public_user(&target) }));
+            // A server mute does not follow someone into the staff: the
+            // admin who set it could no longer take it off (equal role).
+            if target.role == Role::Admin && app.smuted.lock().unwrap().remove(&target.id) {
+                app.broadcast_voice();
+            }
         }
         In::SetBanned { user, banned } => {
             need(me, Role::Admin)?;
@@ -575,6 +600,30 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                         true
                     }
                     _ => false,
+                }
+            };
+            if changed {
+                app.broadcast_voice();
+            }
+        }
+        // Server mute. Only staff (admin or owner) may do it, and only to
+        // someone below their own role. The list lives in `App::smuted`;
+        // every client silences the people on it.
+        In::VoiceMute { user, muted } => {
+            let refuse = || "You cannot mute that person.".to_string();
+            if me.role.rank() < Role::Admin.rank() {
+                return Err(refuse());
+            }
+            let target = app.user(user).ok_or_else(refuse)?;
+            if target.role.rank() >= me.role.rank() {
+                return Err(refuse());
+            }
+            let changed = {
+                let mut s = app.smuted.lock().unwrap();
+                if muted {
+                    s.insert(user)
+                } else {
+                    s.remove(&user)
                 }
             };
             if changed {

@@ -110,26 +110,10 @@ fn clean_name(s: &str) -> Result<String, &'static str> {
     }
     // Only checked for new names: sign-in does not use this, so existing
     // accounts keep working.
-    if n.chars().any(invisible) {
+    if n.chars().any(util::invisible) {
         return Err("Names cannot contain invisible or text-direction characters.");
     }
     Ok(n)
-}
-
-/// Characters that do not show, or that reorder the text around them, so
-/// a new name could look exactly like someone else's.
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-    )
 }
 
 /// This PC itself. Members who join with the invite code arrive from other
@@ -366,11 +350,13 @@ async fn password(
 
 // ---- files ----------------------------------------------------------------
 
+/// The name kept for an upload. Invisible and text-direction characters
+/// are dropped: they can make a program file read as a harmless document.
 fn clean_filename(s: &str) -> String {
     let base = s.rsplit(['/', '\\']).next().unwrap_or("file");
     let n: String = base
         .chars()
-        .filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c))
+        .filter(|c| !c.is_control() && !util::invisible(*c) && !"<>:\"|?*".contains(*c))
         .take(120)
         .collect();
     let n = n.trim().trim_matches('.').to_string();

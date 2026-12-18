@@ -86,6 +86,12 @@ pub struct App {
     pub name: RwLock<String>,
     pub conns: Mutex<HashMap<u64, Conn>>,
     pub voice: Mutex<HashMap<u64, Voice>>,
+    /// People muted for everyone by an admin ("server mute"). Kept in
+    /// memory until they are unmuted or the server restarts, also while
+    /// they are out of voice. Voice travels directly between the clients,
+    /// so it is each client that silences these people; the server only
+    /// says who they are (`smuted` in the voice list).
+    pub smuted: Mutex<HashSet<u64>>,
     pub next_conn: AtomicU64,
     /// Whether the HTTPS listener actually came up.
     pub https_on: bool,
@@ -137,9 +143,12 @@ impl App {
 
     pub fn voice_list(&self) -> Value {
         let v = self.voice.lock().unwrap();
+        let smuted = self.smuted.lock().unwrap();
         Value::Array(
             v.iter()
-                .map(|(u, s)| json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf, "video": s.video, "screen": s.screen }))
+                .map(|(u, s)| {
+                    json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf, "video": s.video, "screen": s.screen, "smuted": smuted.contains(u) })
+                })
                 .collect(),
         )
     }
@@ -214,6 +223,13 @@ impl App {
             v.retain(|f| !ids.contains(&f.0));
         }
         p.retain(|_, v| !v.is_empty());
+    }
+
+    /// Of the given ids, those that are unsent uploads of `uid`.
+    pub(crate) fn uploads_of(&self, uid: u64, ids: &[String]) -> Vec<String> {
+        let p = self.pending.lock().unwrap();
+        let Some(mine) = p.get(&uid) else { return Vec::new() };
+        ids.iter().filter(|id| mine.iter().any(|f| f.0 == **id)).cloned().collect()
     }
 
     /// Allow a limited number of sign-in attempts per address per minute.
@@ -316,6 +332,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         name: RwLock::new(name),
         conns: Mutex::new(HashMap::new()),
         voice: Mutex::new(HashMap::new()),
+        smuted: Mutex::new(HashSet::new()),
         next_conn: AtomicU64::new(1),
         https_on: tls.is_some(),
         internet,

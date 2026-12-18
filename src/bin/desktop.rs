@@ -17,8 +17,16 @@
 //!                             folder into a new install's data folder
 //!           --wait-port <port>  (used by Install) wait until the copy
 //!                             listening on that wake port has quit
+//!           --apply-update    (used by the updater) this file is a
+//!                             downloaded update: put it in place of the
+//!                             installed program, then start that
+//!           --no-start        (with --apply-update) do not start it
+//!           --after-update    (set by --apply-update) do not try to
+//!                             install an update again while starting
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod updater;
 
 use ma_core::internet::{self, Dialer};
 use ma_core::{App, Config};
@@ -29,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
@@ -80,6 +88,13 @@ enum Ev {
     Loaded,
     /// A joined server was given a new local port: save it.
     PortsChanged,
+    /// A file download started, finished or failed (see `Download`).
+    Download { id: u64, name: String, state: &'static str, page: String },
+    /// A joined server's page wants to save a file that can run programs:
+    /// ask the person first (see `Shell::ask_download`).
+    AskDownload { url: String, name: String, page: String },
+    /// The updater's state changed.
+    Update,
 }
 
 struct Joined {
@@ -106,6 +121,9 @@ struct Settings {
     /// on. Sign-ins are stored per port, so a port is never given to a
     /// different server, and entries are never removed.
     ports: HashMap<String, u16>,
+    /// Download updates without asking, and install them when Spot next
+    /// starts or is quit.
+    auto_update: bool,
 }
 
 impl Settings {
@@ -168,6 +186,173 @@ struct Shared {
     /// The server hosted by this program. Only it gets the microphone
     /// without a prompt; other servers make the web view ask first.
     trusted: Option<String>,
+    /// A navigation that has started and not yet shown anything: its
+    /// address, and the page that was (and still is) shown. A click on a
+    /// download link is such a navigation, and it never loads a page.
+    pending_nav: Option<(String, String)>,
+    /// Files saved by the web view in this run.
+    downloads: Vec<Download>,
+    next_download: u64,
+    /// The person is being asked about a download (one question at a time).
+    asking: bool,
+    /// The download the person just said yes to: its address and name.
+    /// Used once.
+    approved: Option<(String, String)>,
+    /// The server (page origin) whose download the person last refused,
+    /// and when: it may not ask again straight away.
+    declined: Option<(String, Instant)>,
+}
+
+/// A file a page asked to save. Pages only ever hear its number and name;
+/// the path stays here.
+struct Download {
+    id: u64,
+    url: String,
+    path: PathBuf,
+    /// The page that started it. Only that server's pages hear about it
+    /// and may ask to show it in Explorer.
+    page: String,
+    /// Started by the start screen or the server hosted here, not by a
+    /// server that was joined.
+    own: bool,
+    done: bool,
+}
+
+/// At most this many files are saved at the same time.
+const MAX_DOWNLOADS: usize = 8;
+/// After "No", a joined server cannot ask about a download for this long.
+const ASK_GAP: Duration = Duration::from_secs(60);
+/// Pages of joined servers can make Spot look for an update this often.
+const PAGE_CHECK_GAP: Duration = Duration::from_secs(15 * 60);
+/// The release page is opened in the browser at most this often.
+const RELEASE_PAGE_GAP: Duration = Duration::from_secs(30);
+
+/// "http://127.0.0.1:7777" of "http://127.0.0.1:7777/x#y".
+fn origin_of(url: &str) -> &str {
+    let after = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let end = url[after..].find(['/', '?', '#']).map(|i| after + i).unwrap_or(url.len());
+    &url[..end]
+}
+
+/// The folder downloads are saved in: the user's Downloads folder, or the
+/// next best place when that cannot be used (a drive that is not there).
+fn downloads_dir() -> Option<PathBuf> {
+    [dirs::download_dir(), dirs::home_dir().map(|h| h.join("Downloads")), dirs::desktop_dir()]
+        .into_iter()
+        .flatten()
+        .find(|d| std::fs::create_dir_all(d).is_ok())
+}
+
+/// True for kinds of file that Windows runs (or opens as a disk or a
+/// shortcut) when they are double-clicked.
+fn runnable(name: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "exe", "msi", "msix", "msp", "appx", "appinstaller", "bat", "cmd", "com", "scr", "pif", "cpl", "lnk", "url", "js", "jse", "vbs",
+        "vbe", "wsf", "wsh", "ps1", "psm1", "hta", "iso", "img", "vhd", "vhdx", "jar", "reg", "dll", "msc", "chm", "scf", "application",
+        "gadget", "inf",
+    ];
+    match name.rsplit_once('.') {
+        Some((_, ext)) => KINDS.iter().any(|k| ext.trim().eq_ignore_ascii_case(k)),
+        None => false,
+    }
+}
+
+/// Mark a saved file as coming from the internet, the way a browser does,
+/// so Windows warns before running it. Left alone when the web view has
+/// marked it already.
+#[cfg(windows)]
+fn mark_from_internet(path: &Path) {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    if std::fs::metadata(&stream).is_err() {
+        let _ = std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_from_internet(_path: &Path) {}
+
+/// A yes/no question in a window of the system's own, which no page can
+/// draw over or answer. "No" is the button chosen by Enter.
+#[cfg(windows)]
+fn confirm(owner: isize, text: &str) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide(TITLE));
+    // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2; IDYES is 6.
+    // SAFETY: both strings end with a zero and live until the call returns;
+    // the owner is this program's own window, or 0 for none.
+    unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), 0x4 | 0x30 | 0x100) == 6 }
+}
+
+#[cfg(not(windows))]
+fn confirm(_owner: isize, _text: &str) -> bool {
+    true
+}
+
+/// A file name that is safe to create in the Downloads folder, from the
+/// name a server suggested.
+fn safe_name(suggested: &Path) -> String {
+    let raw = suggested.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut name: String = raw
+        .chars()
+        // Also characters that do not show or that turn the text around,
+        // which can make a program file read as a document.
+        .map(|c| if c.is_control() || ma_core::util::invisible(c) || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    name = name.trim().trim_end_matches(['.', ' ']).to_string();
+    if name.chars().count() > 120 {
+        // Keep the ending: it says what kind of file this is.
+        let ext: String = match name.rfind('.') {
+            Some(i) if name.len() - i <= 16 => name[i..].to_string(),
+            _ => String::new(),
+        };
+        let keep = 120 - ext.chars().count();
+        name = name.chars().take(keep).collect::<String>() + &ext;
+    }
+    // Names Windows keeps for devices ("CON", "NUL.txt", "COM1" ...).
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    if name.is_empty() || name.starts_with('.') || device {
+        name = format!("download{}{name}", if name.is_empty() || name.starts_with('.') { "" } else { "-" });
+    }
+    name
+}
+
+/// "name.ext", or "name (1).ext" and so on when that is taken, also by a
+/// download still under way.
+fn free_path(dir: &Path, name: &str, busy: &[Download]) -> Option<PathBuf> {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (0..1000)
+        .map(|n| if n == 0 { dir.join(name) } else { dir.join(format!("{stem} ({n}){ext}")) })
+        .find(|p| !p.exists() && !busy.iter().any(|d| d.path.as_os_str().eq_ignore_ascii_case(p.as_os_str())))
+}
+
+/// Open the folder of a downloaded file with the file selected.
+fn reveal(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer reads its own command line: the path goes in quotes
+        // (a file name cannot contain a quote).
+        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(dir) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 struct Shell {
@@ -191,6 +376,17 @@ struct Shell {
     online: Option<bool>,
     /// Where this copy listens for "show your window" (see `listen_for_wake`).
     wake_port: Option<u16>,
+    updater: updater::Updater,
+    /// Joined servers shown in this run: page origin -> what was typed to
+    /// join (invite code or address). An update's restart returns there.
+    joined: HashMap<String, String>,
+    /// "Later" clicked on a joined server's page: page origin -> the
+    /// version it was said about. Hides the update bar there only.
+    page_later: HashMap<String, Option<String>>,
+    /// The last update check a joined server's page asked for.
+    page_check: Option<Instant>,
+    /// When the release page was last opened in the browser.
+    release_opened: Option<Instant>,
 }
 
 impl Shell {
@@ -238,9 +434,20 @@ impl Shell {
         let nav = self.shared.clone();
         let loaded = self.shared.clone();
         let perm = self.shared.clone();
+        let started = self.shared.clone();
+        let finished = self.shared.clone();
+        let started_proxy = self.proxy.clone();
+        let finished_proxy = self.proxy.clone();
         let first = if is_launcher(url) { HOME_FIRST } else { url };
         // Nothing is shown until the first page has loaded.
-        self.shared.lock().unwrap().current.clear();
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.current.clear();
+            s.pending_nav = None;
+            // Downloads of an earlier window ended with it.
+            s.downloads.retain(|d| d.done);
+            s.approved = None;
+        }
         // A context remembers the private scheme it served, so every new
         // window gets a fresh one (same folder: sign-ins are kept).
         self.ctx = WebContext::new(Some(self.data.join("webview")));
@@ -268,7 +475,14 @@ impl Shell {
                     // Only the start of a navigation: the old page is still
                     // shown and may yet cancel it. Trust nothing until the
                     // page-load handler below reports what actually loaded.
+                    // The page shown is remembered in case this turns out
+                    // to be a download (see the download handler).
+                    let shown = match s.pending_nav.take() {
+                        Some((_, shown)) if s.current.is_empty() => shown,
+                        _ => std::mem::take(&mut s.current),
+                    };
                     s.current.clear();
+                    s.pending_nav = (!shown.is_empty()).then_some((url.clone(), shown));
                 } else {
                     drop(s);
                     open_external(&url);
@@ -278,12 +492,123 @@ impl Shell {
             .with_on_page_load_handler(move |event, url| {
                 // wry reports the web view's committed document address
                 // here (WebView2: Source() on NavigationCompleted).
+                // From the moment a new page starts to load, the old one
+                // is gone and can no longer be given its trust back.
+                let mut s = loaded.lock().unwrap();
+                s.pending_nav = None;
                 if let PageLoadEvent::Finished = event {
-                    loaded.lock().unwrap().current = url;
+                    s.current = url;
+                    drop(s);
                     // The start screen asks for its state while still
                     // loading, before it counts as shown: send it now.
                     let _ = loaded_proxy.send_event(Ev::Loaded);
                 }
+            })
+            .with_download_started_handler(move |url: String, path: &mut PathBuf| {
+                let mut s = started.lock().unwrap();
+                // A click on a download link started a navigation, which
+                // emptied `current`, but no page will load: the page that
+                // was shown still is. Only for that very navigation, and
+                // only while nothing else has begun to load.
+                if let Some((nav, shown)) = s.pending_nav.take() {
+                    if s.current.is_empty() && nav.split('#').next() == url.split('#').next() {
+                        s.current = shown;
+                    } else {
+                        s.pending_nav = Some((nav, shown));
+                    }
+                }
+                // Only files from the servers this window may show.
+                let from = url.strip_prefix("blob:").unwrap_or(&url);
+                let allowed = is_launcher(from) || s.allowed.iter().any(|o| from.starts_with(o.as_str()));
+                if !allowed {
+                    return false;
+                }
+                // The page that asked: the one shown (still shown, if a
+                // navigation is under way that has loaded nothing yet).
+                let page = match &s.pending_nav {
+                    Some((_, shown)) if s.current.is_empty() => shown.clone(),
+                    _ => s.current.clone(),
+                };
+                let own = is_launcher(&page) || s.trusted.as_deref().is_some_and(|t| page.starts_with(t));
+                let wanted = safe_name(path);
+                // A joined server's page can start a download by itself,
+                // and the only notice of it is drawn by that same page. So
+                // a file that can run programs is not saved until the
+                // person has said yes in a window of the system's own.
+                // That is asked outside this callback (the web view must
+                // not be kept waiting); "yes" starts the download again.
+                if !own && runnable(&wanted) {
+                    let key = url.split('#').next().unwrap_or("").to_string();
+                    let agreed = s.approved.take().is_some_and(|(u, n)| u == key && n == wanted);
+                    if !agreed {
+                        let refused = s.declined.as_ref().is_some_and(|(o, t)| o == origin_of(&page) && t.elapsed() < ASK_GAP);
+                        if !s.asking && !refused && !page.is_empty() {
+                            s.asking = true;
+                            drop(s);
+                            let _ = started_proxy.send_event(Ev::AskDownload { url, name: wanted, page });
+                        } else {
+                            // Not asked (again) just now: say that it was
+                            // not saved, so the click does not end in nothing.
+                            s.next_download += 1;
+                            let id = s.next_download;
+                            drop(s);
+                            let _ = started_proxy.send_event(Ev::Download { id, name: wanted, state: "failed", page });
+                        }
+                        return false;
+                    }
+                }
+                // From here on a refusal is told to the page, so a click
+                // never ends in nothing at all.
+                let target = if s.downloads.iter().filter(|d| !d.done).count() >= MAX_DOWNLOADS {
+                    None
+                } else {
+                    downloads_dir().and_then(|dir| free_path(&dir, &wanted, &s.downloads))
+                };
+                s.next_download += 1;
+                let id = s.next_download;
+                let Some(target) = target else {
+                    drop(s);
+                    let _ = started_proxy.send_event(Ev::Download { id, name: wanted, state: "failed", page });
+                    return false;
+                };
+                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                s.downloads.push(Download { id, url, path: target.clone(), page: page.clone(), own, done: false });
+                drop(s);
+                *path = target;
+                let _ = started_proxy.send_event(Ev::Download { id, name, state: "started", page });
+                true
+            })
+            .with_download_completed_handler(move |url: String, path: Option<PathBuf>, ok: bool| {
+                let mut s = finished.lock().unwrap();
+                // The web view reports the path only on success; a failed
+                // one is found by its address.
+                let at = match &path {
+                    Some(p) => s.downloads.iter().position(|d| !d.done && d.path.as_os_str().eq_ignore_ascii_case(p.as_os_str())),
+                    None => None,
+                }
+                .or_else(|| s.downloads.iter().position(|d| !d.done && d.url == url));
+                let Some(at) = at else { return };
+                let (id, page) = (s.downloads[at].id, s.downloads[at].page.clone());
+                let name = s.downloads[at].path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // A file from a joined server came through the relay on
+                // this PC, which Windows may not count as the internet.
+                let mark = (ok && !s.downloads[at].own).then(|| s.downloads[at].path.clone());
+                if ok {
+                    s.downloads[at].done = true;
+                    // Remember the last couple of hundred, not every file ever saved.
+                    if s.downloads.len() > 200 {
+                        if let Some(old) = s.downloads.iter().position(|d| d.done) {
+                            s.downloads.remove(old);
+                        }
+                    }
+                } else {
+                    s.downloads.remove(at);
+                }
+                drop(s);
+                if let Some(saved) = mark {
+                    mark_from_internet(&saved);
+                }
+                let _ = finished_proxy.send_event(Ev::Download { id, name, state: if ok { "done" } else { "failed" }, page });
             })
             .with_new_window_req_handler(|url, _features| {
                 // Links in messages open in the user's own browser.
@@ -330,6 +655,7 @@ impl Shell {
             }
             // The old page stays until the new one loads (see `Shared::current`).
             s.current.clear();
+            s.pending_nav = None;
         }
         if let Some((webview, _)) = &self.win {
             let _ = webview.load_url(url);
@@ -443,8 +769,234 @@ impl Shell {
         // Keep serving from the tray; dropping the window also ends the
         // web view and returns its memory.
         self.win = None;
-        self.shared.lock().unwrap().current.clear();
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.current.clear();
+            s.pending_nav = None;
+            // The web view is gone, and with it the downloads it had not
+            // finished: nothing will report them any more.
+            s.downloads.retain(|d| d.done);
+            s.approved = None;
+        }
         false
+    }
+
+    // ---- downloads and updates ------------------------------------------------
+
+    /// True when `url` is a page that may change settings of this program:
+    /// the start screen or the server hosted here.
+    fn is_own_page(&self, url: &str) -> bool {
+        is_launcher(url) || self.shared.lock().unwrap().trusted.as_deref().is_some_and(|t| url.starts_with(t))
+    }
+
+    /// Tell the page that started a download how it is going.
+    fn push_download(&self, id: u64, name: &str, state: &str, page: &str) {
+        let same = origin_of(&self.shared.lock().unwrap().current) == origin_of(page);
+        if let (true, Some((webview, _))) = (same, &self.win) {
+            let detail = json!({ "id": id, "name": name, "state": state });
+            let _ = webview.evaluate_script(&format!("window.dispatchEvent(new CustomEvent('spot-download',{{detail:{detail}}}))"));
+        }
+    }
+
+    /// A joined server's page wants to save a file that can run programs
+    /// (see the download handler). Ask, and on "yes" start that download
+    /// again: this time it is let through.
+    fn ask_download(&mut self, url: String, name: String, page: String) {
+        // Only while that server is still the one shown.
+        let still = origin_of(&self.shared.lock().unwrap().current) == origin_of(&page);
+        let yes = still
+            && self.win.as_ref().is_some_and(|(_, window)| {
+                #[cfg(windows)]
+                let owner = {
+                    use tao::platform::windows::WindowExtWindows;
+                    window.hwnd()
+                };
+                #[cfg(not(windows))]
+                let owner = {
+                    let _ = window;
+                    0
+                };
+                confirm(
+                    owner,
+                    &format!(
+                        "Save \"{name}\"?\n\nThis server wants to save it to your Downloads folder. \
+                        It is a kind of file that can run programs on this PC.\n\nOnly save it if you trust the person who sent it."
+                    ),
+                )
+            });
+        let mut s = self.shared.lock().unwrap();
+        s.asking = false;
+        if !yes {
+            if still {
+                s.declined = Some((origin_of(&page).to_string(), Instant::now()));
+            }
+            return;
+        }
+        // The window was open for a while: the server must still be shown.
+        if origin_of(&s.current) != origin_of(&page) {
+            return;
+        }
+        s.approved = Some((url.split('#').next().unwrap_or("").to_string(), name));
+        drop(s);
+        if let Some((webview, _)) = &self.win {
+            let link = Value::String(url);
+            let _ = webview.evaluate_script(&format!(
+                "(()=>{{const a=document.createElement('a');a.href={link};a.download='';a.style.display='none';document.documentElement.append(a);a.click();a.remove()}})()"
+            ));
+        }
+    }
+
+    /// Send the page shown the updater's state.
+    fn push_update(&self) {
+        let current = self.shared.lock().unwrap().current.clone();
+        if current.is_empty() {
+            return;
+        }
+        let own = self.is_own_page(&current);
+        let mut state = self.updater.json(own);
+        // "Later" clicked on a joined server's page counts there only.
+        if !own {
+            let latest = state["latest"].as_str().map(str::to_string);
+            if self.page_later.get(origin_of(&current)).is_some_and(|v| *v == latest) {
+                state["later"] = json!(true);
+            }
+        }
+        if let Some((webview, _)) = &self.win {
+            let _ = webview.evaluate_script(&format!("window.__spotUpdate={state};window.dispatchEvent(new CustomEvent('spot-update'))"));
+        }
+    }
+
+    /// Hand over to the downloaded update: it waits for this copy to quit,
+    /// takes the place of the installed program and, with `restart`, starts
+    /// it again (hosting if this copy is). True when this copy should quit.
+    fn apply_update(&mut self, update: &updater::Ready, restart: bool) -> bool {
+        let mut cmd = std::process::Command::new(&update.path);
+        cmd.arg("--apply-update");
+        if let Some(port) = self.wake_port {
+            cmd.arg("--wait-port").arg(port.to_string());
+        }
+        if restart {
+            cmd.arg("--data").arg(&self.data);
+            if self.host.is_some() {
+                cmd.arg("--host");
+            } else {
+                // Not hosting, and a joined server is shown: go back there.
+                let current = self.shared.lock().unwrap().current.clone();
+                if let Some(addr) = self.joined.get(origin_of(&current)) {
+                    cmd.arg("--join").arg(addr);
+                }
+            }
+        } else {
+            cmd.arg("--no-start");
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                self.log(&format!("installing update {}", update.version));
+                true
+            }
+            Err(e) => {
+                self.log(&format!("could not start the update {}: {e}", update.path.display()));
+                if restart {
+                    self.updater.fail(format!("The update could not be started. ({e})"));
+                }
+                false
+            }
+        }
+    }
+
+    /// The program is about to quit. With automatic updates on, a
+    /// downloaded update is installed now, without starting Spot again.
+    fn before_quit(&mut self) {
+        if !self.settings.auto_update {
+            return;
+        }
+        if let Some(update) = self.updater.ready() {
+            // Once per download: if it does not work, the next start shows
+            // "Update ready" and leaves it to the person.
+            if updater::mark_tried(&self.data.join("update")) {
+                self.apply_update(&update, false);
+            }
+        }
+    }
+
+    /// Messages that start with "app:". Any page may send them: the update
+    /// bar is part of every page. But the page of a joined server is not
+    /// trusted: it can only make an update ready, never restart Spot,
+    /// change what other pages show, or hammer the update server.
+    /// Returns true when the program should quit.
+    fn app_command(&mut self, uri: &str, cmd: &str) -> bool {
+        let own = self.is_own_page(uri);
+        match cmd {
+            "update:state" => self.push_update(),
+            "update:check" if own => self.updater.check(true),
+            // Quietly (a failure is not shown), and not often.
+            "update:check" => {
+                if self.page_check.is_some_and(|t| t.elapsed() < PAGE_CHECK_GAP) {
+                    self.push_update();
+                } else {
+                    self.page_check = Some(Instant::now());
+                    self.updater.check(false);
+                }
+            }
+            "update:later" if own => self.updater.later(),
+            // Hides the bar on that server's pages only.
+            "update:later" => {
+                let latest = self.updater.json(false)["latest"].as_str().map(str::to_string);
+                if self.page_later.len() >= 64 {
+                    self.page_later.clear();
+                }
+                self.page_later.insert(origin_of(uri).to_string(), latest);
+                self.push_update();
+            }
+            "update:install" => {
+                if self.updater.can_install() {
+                    // From a joined server's page this only downloads.
+                    self.updater.install(own);
+                } else if self.updater.has_update() && !self.release_opened.is_some_and(|t| t.elapsed() < RELEASE_PAGE_GAP) {
+                    // A copy that is not installed: the person gets the new
+                    // version by hand.
+                    self.release_opened = Some(Instant::now());
+                    open_external(updater::RELEASES_PAGE);
+                }
+            }
+            // Only this program's own pages may change the setting.
+            "update:auto:on" | "update:auto:off" => {
+                if own {
+                    let on = cmd.ends_with(":on");
+                    self.settings.auto_update = on;
+                    self.save_settings();
+                    self.updater.set_auto(on);
+                } else {
+                    self.push_update();
+                }
+            }
+            _ => {
+                if let Some(id) = cmd.strip_prefix("reveal:").and_then(|n| n.parse::<u64>().ok()) {
+                    // Only a file saved in this run, for the server that sent it.
+                    let s = self.shared.lock().unwrap();
+                    let path = s
+                        .downloads
+                        .iter()
+                        .find(|d| d.id == id && d.done && origin_of(&d.page) == origin_of(uri))
+                        .map(|d| d.path.clone());
+                    drop(s);
+                    if let Some(path) = path {
+                        reveal(&path);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The updater reported a change: show it, and install at once when
+    /// "Update now" was what started the download.
+    fn on_update(&mut self) -> bool {
+        self.push_update();
+        match self.updater.take_install() {
+            Some(update) => self.apply_update(&update, true),
+            None => false,
+        }
     }
 
     /// Title bar buttons, moving and resizing. Any page may ask for these.
@@ -954,6 +1506,40 @@ fn copy_tree(from: &Path, to: &Path, top: bool, deadline: std::time::Instant, fa
     }
 }
 
+// ---- installing an update -------------------------------------------------------
+
+/// Run by a downloaded update (`--apply-update`), once the copy that
+/// started it has quit: replace the installed program with this file and
+/// start it with the same options. If replacing fails, the program that is
+/// installed is started as it is, so a host is not left with nothing running.
+fn finish_update(data: Option<PathBuf>, host: bool, join: Option<String>, no_start: bool) {
+    let Some(target) = install_dir().map(|d| d.join(EXE_NAME)) else { return };
+    let result = updater::replace_program(&target);
+    if let Some(dir) = &data {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("desktop.log")) {
+            let _ = match &result {
+                Ok(()) => writeln!(f, "{} updated to {}", ma_core::util::now_ms(), ma_core::VERSION),
+                Err(e) => writeln!(f, "{} the update to {} was not installed: {e}", ma_core::util::now_ms(), ma_core::VERSION),
+            };
+        }
+    }
+    if no_start || !target.is_file() {
+        return;
+    }
+    let mut cmd = std::process::Command::new(&target);
+    cmd.arg("--after-update");
+    if let Some(dir) = &data {
+        cmd.arg("--data").arg(dir);
+    }
+    if host {
+        cmd.arg("--host");
+    }
+    if let Some(addr) = &join {
+        cmd.arg("--join").arg(addr);
+    }
+    let _ = cmd.spawn();
+}
+
 // ---- main ---------------------------------------------------------------------
 
 /// The data folder beside the program file, used unless --data is given.
@@ -985,6 +1571,7 @@ fn main() {
     let mut join_now: Option<String> = None;
     let mut migrate_from: Option<PathBuf> = None;
     let mut wait_port: Option<u16> = None;
+    let (mut apply, mut no_start, mut after_update) = (false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -994,8 +1581,20 @@ fn main() {
             "--install" => std::process::exit(if install().is_ok() { 0 } else { 1 }),
             "--migrate-from" => migrate_from = args.next().map(PathBuf::from),
             "--wait-port" => wait_port = args.next().and_then(|p| p.parse().ok()),
+            "--apply-update" => apply = true,
+            "--no-start" => no_start = true,
+            "--after-update" => after_update = true,
             _ => {}
         }
+    }
+    // This file is a downloaded update: take the place of the installed
+    // program. Nothing else is done from here (its folder is not a place
+    // to keep data in).
+    if apply {
+        if let Some(port) = wait_port {
+            wait_for_exit(port);
+        }
+        return finish_update(data_arg, host_now, join_now, no_start);
     }
     // Started by Install: let the old copy quit (it may still be serving),
     // then take over its data. Before `data_dir`, which creates the folder.
@@ -1008,6 +1607,32 @@ fn main() {
     let data = data_dir(data_arg);
     if wake_existing(&data) {
         return;
+    }
+
+    let mut settings = Settings::load(&data.join("desktop.json"));
+    // An update downloaded by an earlier run. With automatic updates on it
+    // is installed now, before any window opens: the downloaded copy
+    // replaces this program file and starts it again with the same options.
+    let can_update = cfg!(windows) && is_installed();
+    let update_dir = data.join("update");
+    let ready = if can_update { updater::ready_file(&update_dir) } else { None };
+    updater::clean(&update_dir, ready.as_ref().map(|r| r.path.as_path()));
+    // Tried once per download (`mark_tried`): if the update cannot take
+    // over, or is stopped before it starts Spot again, the next start
+    // opens Spot as it is and shows "Update ready" instead.
+    let apply_now = ready.is_some() && settings.auto_update && !after_update && updater::mark_tried(&update_dir);
+    if let (Some(update), true) = (&ready, apply_now) {
+        let mut cmd = std::process::Command::new(&update.path);
+        cmd.arg("--apply-update").arg("--data").arg(&data);
+        if host_now {
+            cmd.arg("--host");
+        }
+        if let Some(addr) = &join_now {
+            cmd.arg("--join").arg(addr);
+        }
+        if cmd.spawn().is_ok() {
+            return;
+        }
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1035,7 +1660,6 @@ fn main() {
         let _ = p.send_event(Ev::Menu(e.id.0));
     })));
 
-    let mut settings = Settings::load(&data.join("desktop.json"));
     // Servers joined before ports were remembered: reserve the port each
     // most likely used (its first choice), so no other server is given it
     // together with that server's saved sign-in.
@@ -1054,6 +1678,11 @@ fn main() {
     }
     let ports = Arc::new(Mutex::new(settings.ports.clone()));
     let ctx = WebContext::new(Some(data.join("webview")));
+    let update_proxy = Mutex::new(proxy.clone());
+    let updater = updater::Updater::new(update_dir, rt.handle().clone(), can_update, settings.auto_update, ready, move || {
+        let _ = update_proxy.lock().unwrap().send_event(Ev::Update);
+    });
+    updater.start_timer();
     let mut shell = Shell {
         data,
         settings,
@@ -1071,6 +1700,11 @@ fn main() {
         dialer: Arc::new(Dialer::new()),
         online: None,
         wake_port,
+        updater,
+        joined: HashMap::new(),
+        page_later: HashMap::new(),
+        page_check: None,
+        release_opened: None,
     };
 
     event_loop.run(move |event, target, flow| {
@@ -1101,6 +1735,7 @@ fn main() {
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 if shell.close_window() {
+                    shell.before_quit();
                     *flow = ControlFlow::Exit;
                 }
             }
@@ -1108,17 +1743,26 @@ fn main() {
                 Ev::Show => shell.show(target),
                 Ev::Menu(id) => match id.as_str() {
                     "open" => shell.show(target),
-                    "quit" => *flow = ControlFlow::Exit,
+                    "quit" => {
+                        shell.before_quit();
+                        *flow = ControlFlow::Exit;
+                    }
                     _ => {}
                 },
-                Ev::Ipc { uri, body } => match body.strip_prefix("win:") {
-                    Some(cmd) => {
+                Ev::Ipc { uri, body } => {
+                    if let Some(cmd) = body.strip_prefix("win:") {
                         if shell.window_command(cmd) {
+                            shell.before_quit();
                             *flow = ControlFlow::Exit;
                         }
+                    } else if let Some(cmd) = body.strip_prefix("app:") {
+                        if shell.app_command(&uri, cmd) {
+                            *flow = ControlFlow::Exit;
+                        }
+                    } else {
+                        shell.on_ipc(&uri, &body);
                     }
-                    None => shell.on_ipc(&uri, &body),
-                },
+                }
                 Ev::Hosted(Ok(app)) => {
                     shell.busy = None;
                     let url = format!("{}/", app.local_url());
@@ -1137,6 +1781,7 @@ fn main() {
                 }
                 Ev::Joined(Ok(j)) => {
                     shell.busy = None;
+                    shell.joined.insert(origin_of(&j.url).to_string(), j.addr.clone());
                     shell.settings.recent.retain(|r| r.addr != j.addr);
                     shell.settings.recent.insert(0, Recent { addr: j.addr, name: j.name });
                     shell.settings.recent.truncate(8);
@@ -1161,8 +1806,20 @@ fn main() {
                     }
                 }
                 Ev::Installed(Err(e)) => shell.fail(e),
-                Ev::Loaded => shell.push_state(),
+                Ev::Loaded => {
+                    shell.push_state();
+                    shell.push_update();
+                }
                 Ev::PortsChanged => shell.save_settings(),
+                Ev::Download { id, name, state, page } => shell.push_download(id, &name, state, &page),
+                Ev::AskDownload { url, name, page } => shell.ask_download(url, name, page),
+                Ev::Update => {
+                    // "Update now": the downloaded copy takes over, and
+                    // this one quits the same way as Quit in the tray.
+                    if shell.on_update() {
+                        *flow = ControlFlow::Exit;
+                    }
+                }
             },
             _ => {}
         }

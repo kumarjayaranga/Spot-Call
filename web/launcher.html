@@ -33,6 +33,9 @@
   .spacer { flex: 1; }
   .install { padding: 12px; border-radius: 10px; background: rgb(255 255 255 / .06); box-shadow: inset 0 0 0 1px var(--line); display: grid; gap: 8px; }
   .install b { font-size: 13.5px; }
+  .updates { display: grid; gap: 8px; margin: 12px 0 6px; padding-top: 4px; border-top: 1px solid var(--line); }
+  .updates .btn { padding: 4px 12px; font-size: 13px; }
+  .updates .row { flex-wrap: wrap; }
 
   .btn { display: inline-flex; align-items: center; justify-content: center; padding: 5px 14px; border-radius: 7px; font-weight: 500; font-size: 13.5px; white-space: nowrap;
     background: rgb(255 255 255 / .11); box-shadow: inset 0 .5px 0 rgb(255 255 255 / .16), 0 .5px 1px rgb(0 0 0 / .4); }
@@ -84,6 +87,12 @@
       <b>Install on this PC</b>
       <p class="fine">Adds Desktop and Start Menu shortcuts. Takes a few seconds.</p>
       <button class="btn primary" id="installBtn">Install</button>
+    </div>
+    <div class="updates" id="updates" hidden>
+      <h3>Updates</h3>
+      <p class="fine" id="updText" role="status"></p>
+      <label class="check" id="updAutoRow" title="New versions are downloaded by themselves and installed when Spot next starts."><input type="checkbox" id="updAuto"> Update automatically</label>
+      <div class="row"><button class="btn" id="updCheck" type="button">Check now</button><button class="btn primary" id="updGo" type="button" hidden>Update now</button></div>
     </div>
     <p class="fine" id="foot">Spot · open source</p>
   </aside>
@@ -177,6 +186,40 @@ window.maState = (s) => {
     box.append(row);
   }
 };
+
+// Updates. The program puts what it knows in window.__spotUpdate and then
+// sends a "spot-update" event.
+const app = (m) => window.ipc.postMessage('app:update:' + m);
+const drawUpdate = () => {
+  const u = window.__spotUpdate;
+  if (!u) return;
+  $('updates').hidden = false;
+  const text = {
+    checking: 'Checking for updates…',
+    available: 'Spot ' + u.latest + ' is available.',
+    downloading: 'Downloading update… ' + u.progress + '%',
+    ready: 'Update ready. Restart Spot to finish.',
+    error: u.error || 'The update did not work.',
+  }[u.state] || (u.checked ? 'Spot is up to date.' : '');
+  $('updText').replaceChildren();
+  const b = document.createElement('b');
+  b.textContent = 'Version ' + u.current;
+  $('updText').append(b, text ? ' · ' + text : '');
+  $('updText').style.color = u.state === 'error' ? '#ffb4ae' : '';
+  // A copy that is not installed cannot replace itself.
+  $('updAutoRow').hidden = !u.installed;
+  $('updAuto').checked = !!u.auto;
+  $('updAuto').disabled = !u.canSet;
+  $('updCheck').disabled = u.state === 'checking' || u.state === 'downloading';
+  $('updGo').hidden = !(u.state === 'available' || u.state === 'ready');
+  $('updGo').textContent = u.state === 'ready' ? 'Restart now' : u.installed ? 'Update now' : 'Get it';
+};
+window.addEventListener('spot-update', drawUpdate);
+$('updAuto').onchange = (e) => app('auto:' + (e.target.checked ? 'on' : 'off'));
+$('updCheck').onclick = () => app('check');
+$('updGo').onclick = () => app('install');
+drawUpdate();
+app('state');
 
 $('installBtn').onclick = () => post({ cmd: 'install' });
 $('hostBtn').onclick = () => post({ cmd: 'host' });
