@@ -22,8 +22,8 @@ the host's PC.
   and evens out loud and quiet speech. See [Voice settings](#voice-settings).
 - **A volume for each person**, from 0 to 300%, and **Mute for me**.
   Admins can also mute someone for everyone.
-- **Camera up to 4K at 60 FPS and screen sharing up to 4K at 120 FPS.**
-  Resolution and frame rate are chosen separately.
+- **Camera up to 4K at 60 FPS and screen sharing with Source quality**
+  or fixed presets up to 4K at 120 FPS.
 - **Updates from inside the program**, on request or automatically.
 - **A settings window** with sections for your account, voice, video,
   screen share, notifications, appearance, updates and about.
@@ -169,30 +169,40 @@ remembers who is muted until it is restarted.
 
 ## Video and screen share quality
 
-Resolution and frame rate are chosen separately in **Settings → Video**
-and **Settings → Screen share**, and can be changed during a call.
+To share at the original size and frame rate, choose **Settings → Screen
+share → Resolution → Source quality** before you start sharing. You can
+also use the **Video quality** menu during a call. If you started with a
+fixed preset, stop and share again to lift the original capture limits.
+
+**Source quality** asks the browser for the full screen or window at its
+highest available frame rate. Spot disables the manual FPS selector and
+removes its fixed frame-rate limit. Choosing a fixed resolution again
+restores your previous FPS choice. Each viewer gets a separate stream.
+Source quality allows more upload per viewer for detailed or fast-moving
+content, with a bitrate ceiling that scales with the capture up to 200 Mbit/s.
+
+Your screen tile shows the capture size and measured FPS when available.
+On a viewer's screen tile, the numbers show the video decoded on that device.
+Turn on **Settings → Video → Show call stats** to compare the streams you
+send to different viewers. Still content can produce fewer frames.
+WebRTC compresses the video, and the capture device, encoder, network and
+viewer can all limit the result. Source quality cannot guarantee a
+pixel-perfect copy or identical FPS.
+
+For fixed presets, choose resolution and frame rate separately.
 
 | | Resolution | Frame rate |
 | --- | --- | --- |
 | Camera | 360p, 480p, 720p, 1080p, 1440p, 4K | 15, 30, 60 FPS |
-| Screen share | 720p, 1080p, 1440p, 4K, Source (no size limit) | 15, 30, 60, 120 FPS |
+| Screen share | 720p, 1080p, 1440p, 4K | 15, 30, 60, 120 FPS |
 
-Spot sets the most data to send from the two: about 2.5 Mbit/s for a
+The fixed presets allow about 2.5 Mbit/s for a
 720p camera at 30 FPS, 4 Mbit/s for a 1080p screen at 30 FPS, 12 Mbit/s
 for 1440p at 60 FPS and up to 40 Mbit/s for 4K at 120 FPS, for each
 person in the call.
 
-These are upper limits. High settings such as 4K at 120 FPS need a fast
-PC, a 120 Hz screen and a fast upload, and Spot sends the most your PC
-and connection can manage: when they cannot keep up, the picture gets
-smaller or less smooth by itself. **Settings → Screen share** shows the
-size and frame rate being captured while you share. The data limit
-follows what is really captured, so choosing 4K on a 1080p screen does
-not send more.
-
-While you are sharing, a lower resolution or frame rate applies at once.
-A higher one than the share was started with is used the next time you
-share: stop sharing and share again.
+Lower settings apply during a share. If you raise the settings above
+the original capture limits, Spot prompts you to stop and share again.
 
 ## Same Wi-Fi, no install
 
@@ -319,7 +329,8 @@ If the project folder path is very long, Windows builds can fail with
 
 The interface is plain HTML, CSS and JavaScript in `web/` and is built
 into the program. `spot-server --web web` serves it from disk while you
-edit.
+edit. With Node.js installed, run `node --test tests/screen-share.test.cjs`
+to check the screen sharing logic.
 
 ## Licence
 
