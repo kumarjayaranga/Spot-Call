@@ -1,6 +1,6 @@
 [package]
 name = "ma-servers"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 license = "MIT"
 description = "Spot: a self-hosted, open-source community chat app with text and voice channels."
