@@ -26,9 +26,9 @@
       <label>Name
         <input id="authName" name="username" maxlength="24" autocomplete="username" required>
       </label>
-      <label>Password
-        <input id="authPass" name="password" type="password" maxlength="128" autocomplete="current-password" required>
-      </label>
+      <div class="field"><label for="authPass">Password</label>
+        <div class="pass-row" id="authPassRow"><input id="authPass" name="password" type="password" maxlength="128" autocomplete="current-password" autocapitalize="none" spellcheck="false" required></div>
+      </div>
       <label id="authInviteRow" hidden>Invite password
         <input id="authInvite" type="password" maxlength="128" autocomplete="off">
         <small class="hint">From the person who sent you the link.</small>

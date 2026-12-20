@@ -11,7 +11,7 @@ function client() {
   const boot = app.lastIndexOf('\nwire();');
   assert.ok(boot > 0);
   const api = 'S, V, prefs, screenConstraints, screenNeedsRestart, screenQ, camQ, statsTick, rtcConfig, hub';
-  return vm.runInNewContext(app.slice(0, boot) + '\nreturn {' + api + '};\n})();', {
+  return vm.runInNewContext(app.slice(0, boot) + '\nreturn {' + api + '};\n})();', { matchMedia: () => ({ matches: false }), navigator: {},
     window: {}, location: { host: '127.0.0.1:7777' }, setInterval() {},
   });
 }

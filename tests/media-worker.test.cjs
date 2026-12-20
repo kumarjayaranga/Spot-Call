@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 const code = fs.readFileSync(require.resolve('../web/media-worker.js'), 'utf8');
 function worker() {
-  const env = { t: 0, encoded: [], sent: [], posts: [] };
+  const env = { t: 0, encoded: [], sent: [], posts: [], held: [], encoders: 0 };
   class VideoFrame {
     constructor(src, init) { this.displayWidth = src.displayWidth; this.displayHeight = src.displayHeight; this.timestamp = init.timestamp ?? src.timestamp; this.rotation = ((src.rotation || 0) + (init.rotation || 0)) % 360;
       if (init.rotation % 180) { this.displayWidth = src.displayHeight; this.displayHeight = src.displayWidth; } }
@@ -17,16 +17,17 @@ function worker() {
   }
   class VideoEncoder {
     static async isConfigSupported(config) { return { supported: true, config }; }
-    constructor(cb) { this.cb = cb; this.encodeQueueSize = 0; this.state = 'configured'; }
+    constructor(cb) { env.encoders++; this.cb = cb; this.encodeQueueSize = 0; this.state = 'configured'; }
     configure(cfg) { this.cfg = cfg; }
     encode(f, o) {
       env.encoded.push({ rot: f.rotation, fw: f.displayWidth, at: f.timestamp / 1000, w: this.cfg.width, h: this.cfg.height, key: o.keyFrame, opts: o });
-      this.cb.output({ type: o.keyFrame ? 'key' : 'delta', timestamp: f.timestamp, byteLength: env.size || 10, copyTo() {} });
+      const out = () => this.cb.output({ type: o.keyFrame ? 'key' : 'delta', timestamp: f.timestamp, byteLength: env.size || 10, copyTo() {} });
+      if (env.hold) env.held.push(out); else out();
     }
     close() { this.state = 'closed'; }
   }
   const self = { postMessage: (m) => env.posts.push(m) };
-  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, ACK, lag, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
+  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, ACK, lag, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, setSmall() { small = true; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
     self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval() {}, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
     WebSocket: class { constructor() { env.socket = this; this.readyState = 1; } send(b) { env.sent.push(b); } },
@@ -260,4 +261,111 @@ test('answers with and without the time of arrival both count', () => {
   assert.equal(w.lag(), 0);
   w.onBinary(ack(0, 5));
   assert.equal(w.lag(), 0);
+});
+
+test('iPhone: one encoder, at most 3 pictures in it, and it recovers when nothing comes out', async () => {
+  const w = worker(); w.setSmall();
+  const cast = new w.Cast(1, 30);
+  await share(w, cast, 1000, (t) => t % 33 === 0);
+  assert.equal(w.env.encoders, 1);
+  assert.equal(w.env.encoded[0].opts.avc, undefined, 'a bit rate, not a sharpness');
+  w.env.hold = true;
+  const a = w.env.encoded.length;
+  await share(w, cast, 1500, (t) => t % 33 === 0);
+  assert.equal(w.env.encoded.length - a, 3, 'no more until one comes out');
+  assert.equal(w.env.encoders, 1, 'and no second encoder');
+  // One out, one in.
+  w.env.held.shift()();
+  await share(w, cast, 200, (t) => t % 33 === 0);
+  assert.equal(w.env.encoded.length - a, 4);
+  // Nothing for 2 seconds: started again, with a full picture.
+  w.env.hold = false;
+  for (let i = 0; i < 4000; i++) { w.env.t++; if (w.env.t % 33 === 0) { cast.feed(pic()); await settle(); } }
+  assert.equal(w.env.encoders, 2);
+  const after = w.env.encoded.slice(a + 4);
+  assert.ok(after[0].key && after.length > 40, after.length + ' pictures after it');
+});
+
+test('iPhone: a slow camera gives fewer pictures, not repeated ones, at the right times', async () => {
+  const w = worker(); w.setSmall();
+  const cast = new w.Cast(1, 30);
+  await share(w, cast, 55, (t) => t % 10 === 0);
+  await share(w, cast, 445, (t) => t % 100 === 0);
+  const a = w.env.encoded.length;
+  for (let i = 0; i < 3000; i++) {
+    w.env.t++;
+    if (w.env.t % 100 === 0) { cast.feed(pic()); const e = w.env.encoded.at(-1); assert.ok(Math.abs(e.at - w.env.t) < 34, 'made now, not in the past'); }
+    if (w.env.t % 4 === 0) cast.tick(w.env.t);
+  }
+  assert.equal(w.env.encoded.length - a, 30);
+  // Uneven, but as many as chosen: all of them are sent.
+  const w2 = worker(); w2.setSmall();
+  const c2 = new w2.Cast(1, 30);
+  await share(w2, c2, 500, (t) => t % 33 === 0 || t === 20 || t === 50);
+  const b = w2.env.encoded.length;
+  let fed = 0;
+  await share(w2, c2, 3300, (t) => { const yes = t % 66 === 0 || t % 66 === 43; fed += yes; return yes; });
+  assert.ok(w2.env.encoded.length - b >= fed * 0.9, (w2.env.encoded.length - b) + ' of ' + fed);
+});
+
+test('every picture from the page is answered, also with nowhere to go', () => {
+  const w = worker();
+  let closed = 0;
+  w.message({ t: 'frame', kind: 1, frame: { ...pic(), close() { closed++; } } });
+  assert.equal(closed, 1);
+  assert.equal(w.env.posts.filter((m) => m.t === 'took' && m.kind === 1).length, 1);
+});
+
+test('iPhone: pictures wait for the page to draw, and only a few are kept', () => {
+  const w = worker(); w.setSmall();
+  const s = new w.Show(7, 1);
+  w.shows.set('7|cam', s);
+  let closed = 0;
+  const f = () => ({ displayWidth: 3840, displayHeight: 2160, timestamp: 0, close() { closed++; } });
+  for (let i = 0; i < 10; i++) s.show(f());
+  const pics = () => w.env.posts.filter((m) => m.t === 'pic').length;
+  assert.equal(pics(), 2); assert.equal(closed, 8);
+  w.message({ t: 'drawn', k: '7|cam' });
+  s.show(f());
+  assert.equal(pics(), 3);
+});
+
+test('iPhone: pictures the encoder leaves out do not take up places', async () => {
+  const w = worker(); w.setSmall();
+  const cast = new w.Cast(1, 30);
+  await share(w, cast, 1000, (t) => t % 33 === 0);
+  const sent = w.env.sent.length;
+  // Every fourth picture never comes out.
+  w.env.hold = true;
+  for (let i = 0; i < 6000; i++) {
+    w.env.t++;
+    if (w.env.t % 33) continue;
+    cast.feed(pic());
+    const out = w.env.held.shift();
+    if (out && i % 4) out();
+  }
+  assert.equal(w.env.encoders, 1, 'never started again');
+  const nums = w.env.sent.slice(sent).filter((b) => b.byteLength >= 24).map((b) => new DataView(b).getUint32(8, true));
+  assert.ok(nums.length > 100);
+  for (let i = 1; i < nums.length; i++) assert.equal(nums[i], nums[i - 1] + 1, 'numbers without gaps');
+});
+
+test('iPhone: an encoder that never starts is tried again, and then reported', async () => {
+  const w = worker(); w.setSmall(); w.env.hold = true;
+  const cast = new w.Cast(1, 30);
+  for (let i = 0; i < 20000; i++) { w.env.t++; if (w.env.t % 33 === 0) { cast.feed(pic()); await settle(); } }
+  assert.equal(w.env.encoders, 6);
+  assert.equal(w.env.posts.filter((m) => m.t === 'noencoder').length, 1);
+});
+
+test('iPhone: half the chosen rate still moves evenly, and an overload is told', async () => {
+  const w = worker(); w.setSmall();
+  const cast = new w.Cast(1, 60);
+  let k = 0;
+  await share(w, cast, 3000, (t) => t === 20 || t === 40 || t === 50 || t % 33 === (k++ % 3));
+  const at = w.env.encoded.slice(10).map((e) => e.at);
+  for (let i = 1; i < at.length; i++) assert.ok(at[i] - at[i - 1] < 50, String(at[i] - at[i - 1]));
+  w.env.hold = true;
+  for (let i = 0; i < 1500; i++) { w.env.t++; if (w.env.t % 16 === 0) cast.feed(pic()); }
+  assert.equal(w.env.posts.filter((m) => m.t === 'tooslow').length >= 1, true);
 });

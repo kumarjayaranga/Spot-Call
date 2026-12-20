@@ -110,6 +110,13 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
 .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px; border-radius: 8px; background: rgb(255 255 255 / .07); margin-bottom: 18px; }
 .tab { padding: 5px 8px; border-radius: 6px; font-weight: 500; font-size: 13.5px; color: var(--muted); }
 .tab.on { color: var(--text); background: rgb(255 255 255 / .16); box-shadow: 0 1px 2px rgb(0 0 0 / .35); }
+.field { display: grid; gap: 6px; }
+.pass-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pass-row input { flex: 1 1 170px; min-width: 0; }
+.pass-row .btn, .lock-box .row .btn { flex: none; }
+.lock-box .row { flex-wrap: wrap; }
+.lock-box .row input { flex: 1 1 170px; min-width: 0; }
+.pass-note { color: var(--muted); font-size: 12.5px; }
 .error { color: var(--danger); font-size: 13px; }
 .hint { color: var(--muted); font-size: 13px; }
 @media (max-width: 720px) {
@@ -332,9 +339,10 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
 .tile.full:not(.show) .tile-label { opacity: 0; }
 .tile.full .tile-tools { top: calc(12px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); }
 .tile.full .tile-tools .ibtn { height: 38px; min-width: 38px; }
-/* Without real full screen (iPhone) the tile fills the window instead. */
-body.has-full .call { position: fixed; inset: 0; z-index: 60; border-radius: 0; }
-.tile.full:not(:fullscreen) { position: fixed; inset: 0; width: auto; height: auto; z-index: 5; }
+/* Without real full screen (iPhone, desktop program) the tile fills the window
+   instead: below the title bar, and under menus and notes. */
+body.has-full .call { position: fixed; inset: var(--titlebar) 0 0 0; z-index: 16; border-radius: 0; }
+.tile.full:not(:fullscreen) { position: fixed; inset: var(--titlebar) 0 0 0; width: auto; height: auto; z-index: 5; }
 @media (pointer: coarse) {
   .tile-tools .ibtn { width: 40px; height: 40px; }
   .stage-tiles.strip .tile-tools { display: none; }

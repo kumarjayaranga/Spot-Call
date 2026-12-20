@@ -87,7 +87,8 @@ The same link works for everyone, on any network, and never changes:
   After installing, Spot asks once whether to join that server.
 
 The owner can set a **password for the link** in the same window (click the
-link icon at the top left). The link stays the same; send the password
+link icon at the top left). **Generate** makes
+one up. The link stays the same; send the password
 separately. People who already have an account do not need it.
 
 Closing the window keeps the server running in the system tray; use the
@@ -343,6 +344,12 @@ a web browser; elsewhere that needs `cloudflared` installed. Only tested on Wind
   cannot start, voices still play, at 100% at most.
 - Some mobile browsers cannot share the screen. Joining in a browser was
   tested with Edge on Windows only, with the phone layout in its phone mode.
+- In Safari on an iPhone or iPad the camera sends at most 1080p at 30 FPS,
+  or 720p at 60. Every picture is a full copy there, and Safari closes a
+  page that uses too much memory. This has not been tried on a real iPhone.
+- In the Spot program, full screen fills the window below the title bar, so
+  it can still be moved and closed. Maximize the window for the largest
+  picture.
 - iPhones have no real full screen for a page. There the picture fills the
   browser window instead.
 - Automatic updates and the "Saved to Downloads" notes exist in the

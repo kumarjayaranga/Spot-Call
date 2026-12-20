@@ -139,6 +139,48 @@ const SCREEN_RES = {
   source: { label: 'Source quality' },
 };
 const CAM_FPS = [15, 30, 60];
+// An iPhone or iPad: only there does a touch screen come without a direct way
+// to the camera's pictures. Each one is then a copy, and Safari ends a page
+// that takes too much memory, so size times speed has a limit.
+const SMALL = !window.MediaStreamTrackProcessor && (matchMedia('(pointer: coarse)').matches || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform)));
+const SMALL_MAX = 1920 * 1080 * 30;
+const SMALL_NOTE = 'In Safari on an iPhone or iPad the limit is 1080p at 30 FPS, or 720p at 60. More can use up the memory and close the page.';
+const camCost = (res, fps) => CAM_RES[res].w * CAM_RES[res].h * fps;
+const camSizes = () => Object.entries(CAM_RES).filter(([k]) => !SMALL || camCost(k, 30) <= SMALL_MAX).map(([k, v]) => [k, v.label]);
+const camRates = () => CAM_FPS.filter((f) => !SMALL || camCost(prefs.camRes, f) <= SMALL_MAX).map((f) => [f, f + ' FPS']);
+// Brings the saved choice within the limit.
+function camFit() {
+  if (!SMALL) return;
+  if (!CAM_RES[prefs.camRes]) prefs.camRes = '720';
+  if (!camSizes().some(([k]) => k === String(prefs.camRes))) prefs.camRes = '1080';
+  if (!camRates().some(([f]) => f === Number(prefs.camFps))) prefs.camFps = 30;
+}
+camFit();
+// After another size was chosen, the speeds that go with it.
+function camRateList(row) {
+  if (!SMALL) return;
+  camFit();
+  const s = row.querySelector('select');
+  s.replaceChildren(...camRates().map(([v, t]) => h('option', { value: v }, t)));
+  s.value = String(prefs.camFps);
+}
+// A page that Safari ended says nothing. So while the camera runs, a mark is
+// kept; one that is still there when the page loads means it ended that way.
+const CAM_MARK = 'spot.cam';
+function camMark() {
+  if (!SMALL) return;
+  try {
+    if ((V.cam || V.camWant) && !document.hidden) sessionStorage.setItem(CAM_MARK, '1'); else sessionStorage.removeItem(CAM_MARK);
+  } catch { /* no storage here */ }
+}
+function camAfterCrash() {
+  if (!SMALL) return;
+  try { if (!sessionStorage.getItem(CAM_MARK)) return; sessionStorage.removeItem(CAM_MARK); } catch { return; }
+  const was = camCost(prefs.camRes, prefs.camFps), next = [['720', 30], ['480', 30], ['360', 15]].find(([r, f]) => camCost(r, f) < was);
+  if (next) { [prefs.camRes, prefs.camFps] = next; applyPrefs(); }
+  toast('The page closed while your camera was on, probably because the phone ran out of memory.'
+    + (next ? ' Your camera is now set to ' + next[0] + 'p at ' + next[1] + ' FPS.' : ''), true, { ms: 12000 });
+}
 // What happens to your camera and screen when a connection is too slow for
 // them: they arrive later, at most this many seconds, or (0) stay live and
 // get less sharp.
@@ -319,6 +361,35 @@ async function copyText(text, label) {
   toast((label || 'Text') + ' copied');
 }
 
+// ---- new passwords ----
+// Four groups of four, without characters that look alike: about 79 bits,
+// and still easy to type on a phone.
+const PASS_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+function newPassword() {
+  const out = [], n = PASS_CHARS.length, top = 256 - 256 % n;
+  // Bytes past the last full round would make some characters more likely.
+  while (out.length < 16) for (const b of crypto.getRandomValues(new Uint8Array(32))) if (b < top && out.length < 16) out.push(PASS_CHARS[b % n]);
+  return out.join('').replace(/(.{4})(?!$)/g, '$1-');
+}
+// A field for choosing a password, with a button that makes one up. What it
+// made is shown, and can be copied: nobody could sign in again with a password
+// they never saw. Hidden again with input.mask().
+function passMaker(input) {
+  const note = h('small', { class: 'pass-note', role: 'status', hidden: true }, 'Save this password before you go on. Spot cannot show it again.');
+  const copy = h('button', { class: 'btn small', type: 'button', hidden: true, onclick: () => copyText(input.value, 'Password') }, 'Copy');
+  const make = h('button', { class: 'btn small', type: 'button', title: 'Make up a strong password', onclick: () => {
+    input.value = newPassword(); input.type = 'text';
+    copy.hidden = note.hidden = false;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    copy.focus();
+  } }, 'Generate');
+  const secret = input.type;
+  input.mask = () => { input.type = secret; copy.hidden = note.hidden = true; };
+  // Typing over it makes it the person's own again.
+  input.addEventListener('input', () => { if (!copy.hidden) input.mask(); });
+  return { make, copy, note };
+}
+
 // ---- avatars ----------------------------------------------------------------
 function avatar(u, withStatus) {
   const name = u ? u.name : '?';
@@ -410,13 +481,19 @@ function rtcConfig() {
 }
 
 // ---- sign in ----------------------------------------------------------------
-let authMode = 'login', authLocked = false;
+let authMode = 'login', authLocked = false, authMaker = null;
 function setAuthMode(mode) {
+  if (mode !== authMode) {
+    // A made-up password belongs to a new account, and must not stay unseen.
+    if (!authMaker.copy.hidden) $('#authPass').value = '';
+    $('#authPass').mask();
+  }
   authMode = mode;
   $('#tabLogin').classList.toggle('on', mode === 'login');
   $('#tabRegister').classList.toggle('on', mode === 'register');
   $('#authInviteRow').hidden = !(authLocked && mode === 'register');
   $('#authPass').autocomplete = mode === 'register' ? 'new-password' : 'current-password';
+  authMaker.make.hidden = mode !== 'register';
   $('#authGo').textContent = mode === 'register' ? 'Create account' : 'Sign in';
   $('#authError').hidden = true;
 }
@@ -446,6 +523,7 @@ async function submitAuth(e) {
   e.preventDefault();
   const btn = $('#authGo'), err = $('#authError');
   err.hidden = true; btn.disabled = true;
+  $('#authPass').type = 'password'; // browsers only offer to save a password from such a field
   try {
     const body = { name: $('#authName').value, password: $('#authPass').value };
     if (authMode === 'register') {
@@ -458,6 +536,7 @@ async function submitAuth(e) {
     const r = await api(authMode === 'register' ? '/api/register' : '/api/login', body);
     S.token = r.token; LS.set('token', r.token);
     $('#authPass').value = $('#authInvite').value = '';
+    $('#authPass').mask();
     if (location.hash) history.replaceState(null, '', location.pathname);
     connect();
   } catch (ex) {
@@ -1457,24 +1536,31 @@ function serverDialog() {
 // it can be changed or taken away here, but not shown again.
 function inviteLock(locked) {
   const box = h('div', { class: 'lock-box' });
-  const paint = (on, edit) => {
+  // fresh: the password just set, which can be seen this one time.
+  const paint = (on, edit, fresh) => {
     const err = h('p', { class: 'error', role: 'alert', hidden: true });
     const go = async (password, done) => {
       try { await api('/api/invite-password', { password }); } catch (ex) { err.textContent = ex.message; err.hidden = false; return; }
       toast(done);
-      paint(password !== '', false);
+      paint(password !== '', false, password);
     };
     if (on && !edit) {
-      box.replaceChildren(h('p', null, 'The link has a password. New people need it to create an account, so send it to them too.'),
+      box.replaceChildren(...[h('p', null, 'The link has a password. New people need it to create an account, so send it to them too.'),
+        fresh && h('div', { class: 'row' }, h('input', { class: 'copy', readOnly: true, value: fresh, 'aria-label': 'Invite password' }),
+          h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(fresh, 'Invite password') }, 'Copy')),
+        fresh && h('p', null, 'It is shown only now.'),
         h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => { paint(true, true); box.querySelector('input').focus(); } }, 'Change password'),
-          h('button', { class: 'btn small', type: 'button', onclick: () => go('', 'Invite password removed.') }, 'Remove password')), err);
+          h('button', { class: 'btn small', type: 'button', onclick: () => go('', 'Invite password removed.') }, 'Remove password')), err].filter(Boolean));
       return;
     }
     const pass = h('input', { type: 'text', maxLength: 128, autocomplete: 'off', spellcheck: false, placeholder: 'At least 8 characters' });
+    const maker = passMaker(pass);
     const save = () => (pass.value ? go(pass.value, 'Invite password saved.') : pass.focus());
     pass.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
-    box.replaceChildren(h('label', null, on ? 'New password for the link' : 'Password for the link (optional)', h('div', { class: 'row' }, pass,
-      h('button', { class: 'btn small', type: 'button', onclick: save }, on ? 'Save' : 'Set password'))), err);
+    pass.setAttribute('aria-label', 'Password for the link');
+    box.replaceChildren(h('p', null, on ? 'New password for the link' : 'Password for the link (optional)'),
+      h('div', { class: 'row' }, pass, maker.make, maker.copy,
+        h('button', { class: 'btn small primary', type: 'button', onclick: save }, on ? 'Save' : 'Set password')), maker.note, err);
   };
   paint(!!locked, false);
   return box;
@@ -1654,14 +1740,15 @@ function settingsDialog(section) {
     } }, nameIn, note('Everyone on this server sees the new name right away. It is also the name you sign in with.'), h('div', { class: 'end' }, nameSave));
     const oldP = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Current password', 'aria-label': 'Current password' });
     const newP = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'New password (8 or more characters)', 'aria-label': 'New password' });
+    const maker = passMaker(newP);
     const save = h('button', { class: 'btn primary', type: 'submit' }, 'Change password');
     const form = h('form', { class: 'set-form', onsubmit: async (e) => {
       e.preventDefault();
       save.disabled = true;
-      try { await api('/api/password', { old: oldP.value, new: newP.value }); oldP.value = newP.value = ''; toast('Password changed. Other devices were signed out.'); }
+      try { await api('/api/password', { old: oldP.value, new: newP.value }); oldP.value = newP.value = ''; newP.mask(); toast('Password changed. Other devices were signed out.'); }
       catch (ex) { toast(ex.message, true); }
       save.disabled = false;
-    } }, oldP, newP, h('div', { class: 'end' }, save));
+    } }, oldP, h('div', { class: 'pass-row' }, newP, maker.make, maker.copy), maker.note, h('div', { class: 'end' }, save));
     pane.append(
       top,
       u && card('Name', nameForm),
@@ -1856,12 +1943,14 @@ function settingsDialog(section) {
       pickRow('Delay', 'How late your camera and screen share may arrive. No delay suits talking and games, a longer delay suits showing something in full quality.', 'late', LATE, () => { applyLate(); n.textContent = lateNote(); }, true), n);
   };
   function video(pane) {
+    const camRate = pickRow('Frame rate', 'How smooth your picture moves.', 'camFps', camRates(), applyCamQuality, true);
     pane.append(
       card('Camera',
         h('label', { class: 'set-row' }, words('Camera', 'The camera used in video calls.'), camSel), camNote),
       card('Quality',
-        pickRow('Resolution', 'How sharp your picture is.', 'camRes', Object.entries(CAM_RES).map(([k, v]) => [k, v.label]), applyCamQuality),
-        pickRow('Frame rate', 'How smooth your picture moves.', 'camFps', CAM_FPS.map((f) => [f, f + ' FPS']), applyCamQuality, true),
+        pickRow('Resolution', 'How sharp your picture is.', 'camRes', camSizes(), () => { camRateList(camRate); applyPrefs(); applyCamQuality(); }),
+        camRate,
+        SMALL && note(SMALL_NOTE),
         note('Everyone gets exactly this size and frame rate. You send it once, and the host passes it on to each person, so the host needs the fastest upload. A camera that cannot reach the chosen setting sends its best.')),
       delayCard(),
       card('Call stats',
@@ -2534,6 +2623,7 @@ function voiceTeardown() {
   V.micBusy = V.micAgain = V.micReopen = false;
   V.cam = V.camStream = V.screen = V.screenAudio = V.screenStream = V.screenCap = null;
   V.camBusy = V.screenBusy = V.camWant = V.camAgain = false;
+  camMark();
   for (const k of [...V.tiles.keys()]) dropTile(k);
   V.focus = null; V.turns.clear(); V.facing = ''; V.flip = false;
   clearInterval(V.timer);
@@ -2623,14 +2713,15 @@ function hubOpen() {
   hubClose();
   if (!hubWorks() || !S.media) return;
   const w = hub.w = new Worker('media-worker.js');
-  w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); };
-  w.postMessage({ t: 'open', key: S.media, direct: hubDirect(), url: hubUrl() });
+  w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); else if (e.data.frame) e.data.frame.close(); };
+  w.postMessage({ t: 'open', key: S.media, direct: hubDirect(), small: SMALL, url: hubUrl() });
   applyLate();
   hubSend(1, V.cam); hubSend(2, V.screen); hubSendSound(V.screenAudio);
   hubView();
 }
 function hubClose() {
   if (hub.w) hub.w.postMessage({ t: 'close' });
+  for (const k of ['stop1', 'stop2']) if (hub[k]) { hub[k](); hub[k] = null; }
   if (hub.mic) { hub.mic(); hub.mic = null; }
   if (hub.v) hub.v.postMessage({ t: 'close' });
   hub.w = hub.v = hub.stats = null;
@@ -2649,8 +2740,8 @@ function hubNote(key, text, bad) {
 const hubFps = (kind) => (kind === 1 ? camQ().fps : screenQ().fps || 0); // 0: every picture the source gives
 function hubSend(kind, track) {
   hub['dead' + kind] = false;
-  if (!hub.w) return;
   if (hub['stop' + kind]) { hub['stop' + kind](); hub['stop' + kind] = null; }
+  if (!hub.w) return;
   if (!track) return hub.w.postMessage({ t: 'unsend', kind });
   const w = hub.w;
   // A phone's browser that cannot say how its pictures lie: always copy them.
@@ -2663,10 +2754,19 @@ function hubSend(kind, track) {
   w.postMessage({ t: 'send', kind, fps: hubFps(kind) });
   const el = h('video', { muted: true, playsInline: true });
   el.muted = true; el.srcObject = new MediaStream([track]);
-  let on = true, copy = null, pen = null;
+  let on = true, copy = null, pen = null, last = 0, waits = 0;
+  // One picture at a time: the next is made once the worker took this one, so
+  // a slow device leaves pictures out instead of piling them up.
+  hub['took' + kind] = () => { waits = 0; };
+  const due = () => {
+    const t = performance.now(), fps = hubFps(kind);
+    if ((waits && t - waits < 1000) || (fps && t - last < 600 / fps)) return false;
+    last = waits = t;
+    return true;
+  };
   const next = () => {
     if (!on || hub.w !== w) return;
-    if (el.videoWidth) {
+    if (el.videoWidth && due()) {
       const timestamp = Math.round(performance.now() * 1000);
       let frame = copies ? null : new VideoFrame(el, { timestamp });
       // A phone's picture can come as the sensor sees it, lying on its side,
@@ -2674,8 +2774,9 @@ function hubSend(kind, track) {
       if (!frame || (frame.displayWidth > frame.displayHeight) !== (el.videoWidth > el.videoHeight)) {
         if (frame) frame.close();
         if (!copy) { copy = document.createElement('canvas'); pen = copy.getContext('2d', { alpha: false }); }
-        if (copy.width !== el.videoWidth || copy.height !== el.videoHeight) { copy.width = el.videoWidth; copy.height = el.videoHeight; }
-        pen.drawImage(el, 0, 0);
+        const [cw, ch] = SMALL ? fitSmall(el.videoWidth, el.videoHeight, kind === 1 ? camQ() : CAM_RES[1080]) : [el.videoWidth, el.videoHeight];
+        if (copy.width !== cw || copy.height !== ch) { copy.width = cw; copy.height = ch; }
+        pen.drawImage(el, 0, 0, cw, ch);
         frame = new VideoFrame(copy, { timestamp });
       }
       w.postMessage({ t: 'frame', kind, frame }, [frame]);
@@ -2683,7 +2784,13 @@ function hubSend(kind, track) {
     el.requestVideoFrameCallback(next);
   };
   el.play().then(() => el.requestVideoFrameCallback(next)).catch(() => {});
-  hub['stop' + kind] = () => { on = false; el.srcObject = null; };
+  hub['stop' + kind] = () => { on = false; el.srcObject = null; if (copy) copy.width = copy.height = 0; hub['took' + kind] = null; };
+}
+// The size of a copy on an iPhone or iPad: no more than chosen, whatever its
+// camera gave. A camera that is nearly square may be a little higher.
+function fitSmall(w, h, most) {
+  const k = Math.min(1, most.w / Math.max(w, h), Math.sqrt(most.w * most.h * 1.34 / (w * h)));
+  return k < 1 ? [Math.round(w * k / 2) * 2, Math.round(h * k / 2) * 2] : [w, h];
 }
 // What is sent must lie the same way as your own picture on this page. If
 // not, this browser does not say how to turn it: copy it from a player.
@@ -2717,18 +2824,21 @@ function hubMessage(m) {
     renderStage();
   } else if (m.t === 'pic') {
     const s = hub.shows.get(k), f = m.frame;
-    if (s && s.c) {
+    try { if (s && s.c) {
       const fw = f.displayWidth, fh = f.displayHeight, side = m.turn % 180 !== 0, cw = side ? fh : fw, ch = side ? fw : fh;
-      if (s.c.width !== cw || s.c.height !== ch) { s.c.width = cw; s.c.height = ch; }
+      const [ow, oh] = SMALL ? fitSmall(cw, ch, CAM_RES[1080]) : [cw, ch], kx = ow / cw, ky = oh / ch;
+      if (s.c.width !== ow || s.c.height !== oh) { s.c.width = ow; s.c.height = oh; }
       if (m.turn) {
-        s.draw.setTransform(1, 0, 0, 1, cw / 2, ch / 2);
+        s.draw.setTransform(kx, 0, 0, ky, ow / 2, oh / 2);
         s.draw.rotate(m.turn * Math.PI / 180);
         s.draw.drawImage(f, -fw / 2, -fh / 2);
         s.draw.setTransform(1, 0, 0, 1, 0, 0);
-      } else s.draw.drawImage(f, 0, 0);
+      } else s.draw.drawImage(f, 0, 0, ow, oh);
+    } } finally {
+      f.close();
+      hub.w.postMessage({ t: 'drawn', k }); // the worker counts on it
     }
-    f.close();
-  } else if (m.t === 'sound') hubSound(m);
+  } else if (m.t === 'took') { const took = hub['took' + m.kind]; if (took) took(); } else if (m.t === 'sound') hubSound(m);
   else if (m.t === 'stats') { hub.stats = m; checkTurn(m.sending[1]); hubTidy(); if (needsStats()) statsTick(); }
   else if (m.t === 'skipped') {
     hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
@@ -2737,14 +2847,14 @@ function hubMessage(m) {
   } else if (m.t === 'sendskipped') {
     hubNote('send', 'Your upload is too slow for the quality you chose. The others were ' + m.max / 1000 + ' seconds behind, so it jumped forward to live. A lower quality, or No delay, would fit.', true);
   } else if (m.t === 'tooslow') {
-    hubNote('cpu' + m.kind, 'This PC cannot encode your ' + (m.kind === 1 ? 'camera' : 'screen') + ' at the size and frame rate you chose, so some pictures are left out. A lower setting would fit.', true);
+    hubNote('cpu' + m.kind, 'This device cannot encode your ' + (m.kind === 1 ? 'camera' : 'screen') + ' at the size and frame rate you chose, so some pictures are left out. A lower setting would fit.', true);
   } else if (m.t === 'noencoder') {
     hub['dead' + m.kind] = true; // started again by a change of quality
-    hubNote('enc' + m.kind, 'This PC cannot encode video of that size. Choose a lower resolution.', true);
+    hubNote('enc' + m.kind, 'This device cannot encode video of that size. Choose a lower resolution.', true);
   } else if (m.t === 'slowdecode') {
-    hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture as fast as it comes. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
+    hubNote('dec' + m.uid, 'This device cannot show ' + uname(m.uid) + '’s picture as fast as it comes. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
   } else if (m.t === 'decerror' && m.soft) {
-    hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture. A lower resolution may work.', true);
+    hubNote('dec' + m.uid, 'This device cannot show ' + uname(m.uid) + '’s picture. A lower resolution may work.', true);
   }
 }
 function hubDrop(k, quiet) {
@@ -2968,6 +3078,7 @@ async function camStart() {
   // One camera opens at a time; a newer request (e.g. another device picked) runs after it.
   if (V.camBusy) { V.camAgain = true; return; }
   V.camBusy = true;
+  camMark(); // before it opens: that alone may be too much
   renderCallControls();
   const gen = V.gen, cgen = ++V.camGen;
   const open = (withDevice) => navigator.mediaDevices.getUserMedia({ video: camConstraints(withDevice) }).then((s) => s.getVideoTracks()[0] || null);
@@ -3009,6 +3120,7 @@ async function camStart() {
     } else {
       if (failed) toast(CAM_ERR, true);
       V.camWant = !!V.cam;
+      camMark();
       renderCallControls();
     }
     if (again && V.camWant) camStart();
@@ -3028,9 +3140,10 @@ async function camStart() {
 function camStop() {
   V.camWant = false; V.camAgain = false;
   V.camGen++; // a camera still opening is dropped when it arrives
-  if (!V.cam) return renderCallControls();
+  if (!V.cam) { camMark(); return renderCallControls(); }
   V.cam.stop();
   V.cam = V.camStream = null;
+  camMark();
   hubSend(1, null);
   applyVoiceState();
 }
@@ -3155,10 +3268,12 @@ function toggleQuality(btn) {
   const paint = () => paintScreenQuality(fpsRow, now, again);
   const screenChanged = () => { applyScreenQuality(); paint(); };
   const fpsRow = pick('Frame rate', 'screenFps', SCREEN_FPS.map((f) => [f, f + ' FPS']), screenChanged, true);
+  const camRate = pick('Frame rate', 'camFps', camRates(), applyCamQuality, true);
   const el = h('section', { class: 'glass pop qpop', role: 'dialog', 'aria-label': 'Video quality' },
     h('h4', null, icon('camera', 15), 'Camera'),
-    pick('Resolution', 'camRes', Object.entries(CAM_RES).map(([k, v]) => [k, v.label]), applyCamQuality),
-    pick('Frame rate', 'camFps', CAM_FPS.map((f) => [f, f + ' FPS']), applyCamQuality, true),
+    pick('Resolution', 'camRes', camSizes(), () => { camRateList(camRate); applyPrefs(); applyCamQuality(); }),
+    camRate,
+    SMALL && h('p', { class: 'q-note' }, SMALL_NOTE),
     h('h4', null, icon('screen', 15), 'Screen share'),
     pick('Resolution', 'screenRes', Object.entries(SCREEN_RES).map(([k, v]) => [k, v.label]), screenChanged),
     fpsRow,
@@ -3232,7 +3347,9 @@ function toggleFocus(k) {
 }
 
 // iPhones have no full screen for a page's own elements: there the tile
-// fills the window instead (class "full").
+// fills the window instead (class "full"). So it does in the desktop program,
+// below its title bar: real full screen would cover that bar, and with it the
+// only way to move, shrink or close the window.
 const isFull = (t) => document.fullscreenElement === t.el || V.full === t;
 function leaveFull(t) {
   if (document.fullscreenElement === t.el) document.exitFullscreen().catch(() => {});
@@ -3241,7 +3358,7 @@ function leaveFull(t) {
 function fullscreen(t) {
   if (isFull(t)) return leaveFull(t);
   const fill = () => { if (V.tiles.get(t.k) === t) { V.full = t; fullChanged(); } };
-  if (t.el.requestFullscreen) t.el.requestFullscreen().catch(fill); else fill();
+  if (t.el.requestFullscreen && !desktop) t.el.requestFullscreen().catch(fill); else fill();
 }
 function fullChanged() {
   document.body.classList.toggle('has-full', !!V.full);
@@ -3720,6 +3837,9 @@ function wire() {
   // The limits of a zoomed picture follow its size.
   window.addEventListener('resize', () => { for (const t of V.tiles.values()) if (t.z.s > 1) setZoom(t, t.z.s, t.z.x, t.z.y); });
 
+  authMaker = passMaker($('#authPass'));
+  $('#authPassRow').append(authMaker.make, authMaker.copy);
+  $('#authPassRow').after(authMaker.note);
   $('#tabLogin').onclick = () => setAuthMode('login');
   $('#tabRegister').onclick = () => setAuthMode('register');
   $('#authForm').onsubmit = submitAuth;
@@ -3846,11 +3966,15 @@ function wire() {
     if (nearBottom() && document.hasFocus() && isUnread(S.cur)) { markRead(S.cur); renderChannels(); }
   });
   window.addEventListener('focus', () => { if (S.cur && !V.stage && nearBottom()) { markRead(S.cur); renderChannels(); } });
+  document.addEventListener('visibilitychange', camMark);
+  if (SMALL) window.addEventListener('pagehide', () => { try { sessionStorage.removeItem(CAM_MARK); } catch { /* no storage here */ } });
+  if (SMALL) window.addEventListener('pageshow', camMark);
   window.addEventListener('beforeunload', () => { if (V.channel) send({ t: 'voice_leave' }); });
 }
 
 wire();
 applyPrefs();
+camAfterCrash();
 if (S.token) connect(); else showAuth();
 
 })();
