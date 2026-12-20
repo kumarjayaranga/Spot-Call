@@ -45,6 +45,7 @@ function connect() {
   if (stopped) return;
   ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
+  got = 0; // frames can arrive before the first clock answer
   const me = ws;
   me.onopen = () => me.send(JSON.stringify({ t: 'open', key, voice }));
   me.onmessage = (e) => {
@@ -65,7 +66,7 @@ function connect() {
 }
 function ready() {
   open = true; retry = 0;
-  sent = acked = got = 0; marks = []; flight = MIN_FLIGHT;
+  sent = acked = 0; marks = []; flight = MIN_FLIGHT;
   for (const c of casts.values()) c.wantKey = true;
 }
 const tell = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
@@ -204,7 +205,8 @@ class Cast {
         new Uint8Array(buf, HEAD).set(inf);
         c.copyTo(new Uint8Array(buf, HEAD + inf.length));
         this.st.frames++; this.st.bytes += buf.byteLength; this.st.lag = Math.max(this.st.lag || 0, serverNow() - c.timestamp / 1000);
-        enc.warm++;
+        // An error now and then (a driver restart) must not add up.
+        if (++enc.warm === 300) this.fails = 0;
         this.ordered(num, () => push(buf, c.timestamp / 1000, first && lane === 0, this.kind));
       },
       error: (e) => {
@@ -286,7 +288,7 @@ function head(d, kind, flags, lane, num, at, infoLen, share) {
 }
 
 // ---- sending the shared sound ----
-let sound = null;
+let sound = null, pcm = null;
 function startSound(stream, bitrate) {
   stopSound();
   const me = sound = { reader: stream.getReader(), enc: null, num: 0, share: shares = (shares + 1) % 65536, base: null };
@@ -421,15 +423,20 @@ class Show {
         this.late = []; this.delay = serverNow() - i.at + 150;
       }
       this.share = i.share; this.wait = false;
-      this.gen = (this.gen || 0) + 1;
-      for (const d of this.decs) if (d) { try { d.close(); } catch { /* already closed */ } }
-      this.decs = [];
+      this.dropDecoders();
     }
     if (this.wait) return;
     this.next = i.num + 1;
     this.arrived(i.at);
     if (i.info) this.info = i.info;
     this.store.push(i);
+  }
+  dropDecoders() {
+    this.gen = (this.gen || 0) + 1;
+    for (const d of this.decs) if (d) { try { d.close(); } catch { /* already closed */ } }
+    this.decs = [];
+    for (const p of this.pics) p.close();
+    this.pics = [];
   }
   decoder(lane, info) {
     const gen = this.gen;
@@ -443,9 +450,12 @@ class Show {
       },
       error: (e) => {
         if (gen !== this.gen) return;
-        post({ t: 'decerror', uid: this.uid, kind: this.kind, message: String(e && e.message) });
+        post({ t: 'decerror', uid: this.uid, kind: this.kind, soft: !!this.soft, message: String(e && e.message) });
+        // Again: this graphics chip cannot do it, the processor can.
+        this.errors = (this.errors || 0) + 1;
+        if (this.errors > 1) this.soft = true;
         this.next = -1; this.wait = true; // goes on at the next full picture
-        this.gen++; this.decs = [];
+        this.dropDecoders();
       },
     });
     const cfg = { codec: info.codec, codedWidth: info.w, codedHeight: info.h, optimizeForLatency: true };
@@ -454,14 +464,14 @@ class Show {
     return d;
   }
   hearFrame(i) {
+    if (!i.info) return;
     this.st.bytes += i.size;
     if (i.share !== this.ashare) {
       this.ashare = i.share; this.ears = [];
       if (this.adec) { try { this.adec.close(); } catch { /* already closed */ } }
       this.adec = null;
     }
-    // Sound alone (the call view is closed) sets the delay by itself.
-    if (!this.store.length && now() - this.shownAt > 1000) this.arrived(i.at);
+    this.arrived(i.at);
     this.ears.push(i);
   }
   tick(t) {
@@ -477,7 +487,15 @@ class Show {
     const step = 1000 / ((this.info && this.info.fps) || 60);
     // Decoded a little ahead; decoders only hold a few pictures.
     const ahead = Math.min(150, step * 6);
-    while (this.store.length && this.store[0].at <= clock + ahead && this.pics.length < 10) {
+    // This PC cannot decode as fast as the pictures come: the same rule as
+    // for a slow connection.
+    if (this.store.length && this.store[0].at < clock - MAX_BEHIND) {
+      let k = this.store.length - 1;
+      while (k > 0 && !(this.store[k].flags & KEY)) k--;
+      if (k > 0) { this.store.splice(0, k); this.dropDecoders(); post({ t: 'slowdecode', uid: this.uid, kind: this.kind }); }
+    }
+    const busy = () => this.decs.reduce((n, d) => n + (d && d.state === 'configured' ? d.decodeQueueSize : 0), 0) >= 12;
+    while (this.store.length && this.store[0].at <= clock + ahead && this.pics.length < 10 && !busy()) {
       const i = this.store.shift();
       if (i.info) {
         const d = this.decs[i.lane];
@@ -501,13 +519,17 @@ class Show {
   play(i) {
     if (!this.adec) {
       const gen = this.ashare;
+      // The decoder counts its time on from the first piece, whatever is
+      // left out after that, so each piece's own time is kept here.
+      const ats = this.ats = [];
       this.adec = new AudioDecoder({
         output: (a) => {
+          const own = ats.length ? ats.shift() : a.timestamp / 1000;
           if (gen === this.ashare) {
             const n = a.numberOfFrames, ch = [];
             for (let c = 0; c < a.numberOfChannels; c++) { const x = new Float32Array(n); a.copyTo(x, { planeIndex: c, format: 'f32-planar' }); ch.push(x); }
             // When it should be heard, on the clock page and worker share.
-            const at = a.timestamp / 1000 + this.delay - offset + performance.timeOrigin;
+            const at = own + this.delay - offset + performance.timeOrigin;
             post({ t: 'sound', uid: this.uid, ch, rate: a.sampleRate, at }, ch.map((x) => x.buffer));
           }
           a.close();
@@ -516,6 +538,7 @@ class Show {
       });
       this.adec.configure({ codec: 'opus', sampleRate: i.info.rate, numberOfChannels: i.info.ch });
     }
+    this.ats.push(i.at);
     this.adec.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(i.at * 1000), data: i.data }));
   }
   stop() {
@@ -530,7 +553,7 @@ class Show {
 setInterval(() => {
   const t = now();
   for (const c of casts.values()) c.tick(t);
-  if (offset != null) for (const s of shows.values()) s.tick(t);
+  if (offset != null) for (const s of shows.values()) { try { s.tick(t); } catch { /* bad data from this one person */ } }
 }, 4);
 
 // Once a second, for the call stats and the "too slow" notes.
@@ -563,7 +586,18 @@ self.onmessage = (e) => {
   } else if (m.t === 'fps') { const c = casts.get(m.kind); if (c && c.fps !== m.fps) { c.fps = m.fps; c.lanes = 0; c.reset(); } }
   else if (m.t === 'frame') { const c = casts.get(m.kind); if (c) c.feed(m.frame); else m.frame.close(); }
   else if (m.t === 'unsend') { const c = casts.get(m.kind); if (c) c.stop(); }
-  else if (m.t === 'sendsound') startSound(m.readable, m.bitrate);
+  else if (m.t === 'sendsound') {
+    if (m.readable) return startSound(m.readable, m.bitrate);
+    // From browsers that can only hand over samples, see 'pcm'.
+    let mine;
+    const stream = new ReadableStream({ start(c) { mine = { c, n: 0 }; }, cancel() { if (pcm === mine) pcm = null; } });
+    startSound(stream, m.bitrate);
+    pcm = mine;
+  } else if (m.t === 'pcm') {
+    if (!pcm) return;
+    pcm.c.enqueue(new AudioData({ format: 'f32-planar', sampleRate: m.rate, numberOfFrames: m.x.length, numberOfChannels: 1, timestamp: Math.round(pcm.n / m.rate * 1e6), data: m.x }));
+    pcm.n += m.x.length;
+  }
   else if (m.t === 'unsendsound') stopSound();
   else if (m.t === 'out') { const s = shows.get(m.k); if (s) s.writer = m.writable.getWriter(); }
   else if (m.t === 'unshow') { const s = shows.get(m.k); if (s) { s.stop(); shows.delete(m.k); } }

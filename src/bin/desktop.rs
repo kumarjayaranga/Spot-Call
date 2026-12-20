@@ -2138,7 +2138,16 @@ fn main() {
                 Ev::Show => shell.show(target),
                 Ev::JoinLink(code) => {
                     shell.show(target);
-                    if shell.busy.is_some() {
+                    let at = shell.shared.lock().unwrap().current.clone();
+                    if let Some(app) = shell.host.clone().filter(|a| a.invite().as_deref() == Some(code.as_str())) {
+                        // The link of the server hosted here.
+                        let own = app.local_url();
+                        if origin_of(&at) != origin_of(&own) {
+                            shell.navigate(&format!("{own}/"));
+                        }
+                    } else if shell.joined.get(origin_of(&at)).is_some_and(|c| *c == code) {
+                        // That server is open already; a call in it goes on.
+                    } else if shell.busy.is_some() {
                         confirm_ok(shell.owner(), "Spot is busy right now. Open the invite link again in a moment.");
                     } else {
                         // Via the start screen, so "Joining…" and any error show there.

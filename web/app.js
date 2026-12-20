@@ -2565,6 +2565,7 @@ function hubOpen() {
 }
 function hubClose() {
   if (hub.w) hub.w.postMessage({ t: 'close' });
+  if (hub.mic) { hub.mic(); hub.mic = null; }
   if (hub.v) hub.v.postMessage({ t: 'close' });
   hub.w = hub.v = hub.stats = null;
   for (const k of [...hub.shows.keys()]) hubDrop(k);
@@ -2581,6 +2582,7 @@ function hubNote(key, text, bad) {
 }
 const hubFps = (kind) => (kind === 1 ? camQ().fps : screenQ().fps || 0); // 0: every picture the source gives
 function hubSend(kind, track) {
+  hub['dead' + kind] = false;
   if (!hub.w) return;
   if (hub['stop' + kind]) { hub['stop' + kind](); hub['stop' + kind] = null; }
   if (!track) return hub.w.postMessage({ t: 'unsend', kind });
@@ -2630,7 +2632,7 @@ function hubMessage(m) {
     }
     f.close();
   } else if (m.t === 'sound') hubSound(m);
-  else if (m.t === 'stats') { hub.stats = m; if (needsStats()) statsTick(); }
+  else if (m.t === 'stats') { hub.stats = m; hubTidy(); if (needsStats()) statsTick(); }
   else if (m.t === 'skipped') {
     hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was 10 seconds behind and jumped forward to live.', true);
   } else if (m.t === 'viewerslow') {
@@ -2640,7 +2642,12 @@ function hubMessage(m) {
   } else if (m.t === 'tooslow') {
     hubNote('cpu' + m.kind, 'This PC cannot encode your ' + (m.kind === 1 ? 'camera' : 'screen') + ' at the size and frame rate you chose, so some pictures are left out. A lower setting would fit.', true);
   } else if (m.t === 'noencoder') {
+    hub['dead' + m.kind] = true; // started again by a change of quality
     hubNote('enc' + m.kind, 'This PC cannot encode video of that size. Choose a lower resolution.', true);
+  } else if (m.t === 'slowdecode') {
+    hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture as fast as it comes. It was 10 seconds behind and jumped forward to live.', true);
+  } else if (m.t === 'decerror' && m.soft) {
+    hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture. A lower resolution may work.', true);
   }
 }
 function hubDrop(k, quiet) {
@@ -2686,9 +2693,25 @@ function relayVoice(uid, tell) {
 }
 function relayTo() { if (hub.v) hub.v.postMessage({ t: 'to', users: [...V.peers].filter(([, p]) => p.relay).map(([uid]) => uid) }); }
 function relayMic() {
-  if (!hub.v || !V.sent || !window.MediaStreamTrackProcessor) return;
-  const { readable } = new MediaStreamTrackProcessor({ track: V.sent });
-  hub.v.postMessage({ t: 'sendsound', readable, bitrate: (VOICE_Q[prefs.voiceQ] || VOICE_Q.standard)[1] }, [readable]);
+  if (hub.mic) { hub.mic(); hub.mic = null; }
+  if (!hub.v || !V.sent) return;
+  const bitrate = (VOICE_Q[prefs.voiceQ] || VOICE_Q.standard)[1];
+  if (window.MediaStreamTrackProcessor) {
+    const { readable } = new MediaStreamTrackProcessor({ track: V.sent });
+    return hub.v.postMessage({ t: 'sendsound', readable, bitrate }, [readable]);
+  }
+  // Firefox and Safari: take the samples from the sound engine.
+  const ctx = V.ctx, w = hub.v;
+  let on = true, src = null, node = null;
+  hub.mic = () => { on = false; if (src) src.disconnect(); if (node) { node.port.onmessage = null; node.disconnect(); } };
+  (ctx && ctx.audioWorklet ? ctx.audioWorklet.addModule('/mic-worklet.js') : Promise.reject(new Error('no worklet'))).then(() => {
+    if (!on || hub.v !== w) return;
+    w.postMessage({ t: 'sendsound', bitrate });
+    src = ctx.createMediaStreamSource(new MediaStream([V.sent]));
+    node = new AudioWorkletNode(ctx, 'spot-mic', { numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
+    node.port.onmessage = (e) => w.postMessage({ t: 'pcm', x: e.data, rate: ctx.sampleRate }, [e.data.buffer]);
+    src.connect(node);
+  }).catch(() => { if (on) toast('The others cannot hear you in this browser. Use Spot, Chrome or Edge.', true); });
 }
 // Pieces of 20 ms, played end to end. How much is kept in store follows how
 // unevenly they arrive; what comes too late is skipped, so it stays live.
@@ -2722,8 +2745,9 @@ const hubStream = (uid, what) => { const s = hub.shows.get(uid + '|' + what); re
 // to the picture. They are played end to end, a hair faster or slower to
 // stay with the picture, and moved only when they are clearly off.
 function hubSound(m) {
-  const ctx = V.ctx;
-  if (!ctx || !V.bus || ctx.state !== 'running') return;
+  const ctx = V.ctx, v = vstate(m.uid);
+  // A share that just ended can still have sound on its way here.
+  if (!v || !v.screen || !ctx || !V.bus || ctx.state !== 'running') return;
   let ear = hub.ears.get(m.uid);
   if (!ear) {
     ear = { key: 'sound', el: null, gain: ctx.createGain(), next: 0, rate: 1 };
@@ -2956,7 +2980,7 @@ function screenStop() {
 function applyCamQuality() {
   if (!V.cam) return;
   if (hub.w) hub.w.postMessage({ t: 'fps', kind: 1, fps: hubFps(1) });
-  V.cam.applyConstraints(camConstraints(false)).catch(() => {});
+  V.cam.applyConstraints(camConstraints(false)).catch(() => {}).then(() => { if (hub.dead1 && V.cam) hubSend(1, V.cam); });
 }
 function applyScreenQuality() {
   const track = V.screen;
@@ -2964,7 +2988,7 @@ function applyScreenQuality() {
   if (hub.w) hub.w.postMessage({ t: 'fps', kind: 2, fps: hubFps(2) });
   track.applyConstraints(screenConstraints(track)).catch(() => {
     if (track === V.screen) toast('The capture device could not apply the new quality. Stop sharing and share again.', true);
-  });
+  }).then(() => { if (hub.dead2 && track === V.screen) hubSend(2, track); });
   // Lower settings apply at once; higher ones than the share was started with need a new share.
   const more = screenNeedsRestart();
   if (!V.screenCap) return;

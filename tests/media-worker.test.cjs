@@ -23,9 +23,14 @@ function worker() {
     close() { this.state = 'closed'; }
   }
   const self = { postMessage: (m) => env.posts.push(m) };
-  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, onBinary, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
+  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, onBinary, connect, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
     self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval() {}, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
+    WebSocket: class { constructor() { env.socket = this; this.readyState = 1; } send(b) { env.sent.push(b); } },
+    // Like the real one: counts on from the first piece's time.
+    AudioDecoder: class { constructor(cb) { this.cb = cb; this.n = 0; } configure() {} close() {}
+      decode(c) { this.first ??= c.timestamp; this.cb.output({ timestamp: this.first + this.n++ * 20000, numberOfFrames: 960, numberOfChannels: 1, sampleRate: 48000, copyTo() {}, close() {} }); } },
+    EncodedAudioChunk: class { constructor(o) { Object.assign(this, o); } },
     EncodedVideoChunk: class { constructor(o) { Object.assign(this, o); } },
   });
   api.setup();
@@ -96,4 +101,36 @@ test('late pictures are shown late, and all of them', async () => {
   }
   assert.ok(shown.length > 450);
   assert.deepEqual(shown, shown.map((_, i) => i));
+});
+
+test('sound keeps its place after pieces were left out', () => {
+  const w = worker(), info = new TextEncoder().encode(JSON.stringify({ codec: 'opus', rate: 48000, ch: 1 }));
+  const piece = (num, at) => {
+    const b = new ArrayBuffer(24 + info.length + 4), d = new DataView(b);
+    d.setUint8(0, 1); d.setUint8(1, 3); d.setUint8(2, 1); d.setUint32(4, 9, true); d.setUint32(8, num, true);
+    d.setFloat64(12, at, true); d.setUint16(20, info.length, true); d.setUint16(22, 1, true);
+    new Uint8Array(b, 24).set(info);
+    return b;
+  };
+  for (let i = 0; i < 200; i++) {
+    const at = i * 20;
+    w.env.t = at + 30;
+    if (i < 50 || i >= 75) w.onBinary(piece(i, at)); // half a second is missing
+    const s = w.shows.get('9|screen');
+    if (s) s.tick(w.env.t);
+  }
+  const last = w.env.posts.filter((p) => p.t === 'sound').pop();
+  assert.ok(last.at > 199 * 20, 'planned ' + (last.at - 199 * 20) + ' ms after it was made');
+});
+
+test('frames that come before the first clock answer are counted', () => {
+  const w = worker();
+  w.connect();
+  const s = w.env.socket, acks = () => w.env.sent.filter((b) => b.byteLength === 9).map((b) => new DataView(b).getFloat64(1, true));
+  const b = new ArrayBuffer(1000); new DataView(b).setUint8(0, 1); new DataView(b).setUint8(1, 2);
+  s.onmessage({ data: '{"t":"opened"}' });
+  s.onmessage({ data: b });
+  s.onmessage({ data: '{"t":"clock","c":0,"s":0}' });
+  s.onmessage({ data: b.slice(0) });
+  assert.deepEqual(acks(), [1000, 2000]);
 });

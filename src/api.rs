@@ -26,6 +26,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("wordmark.png", "image/png", include_bytes!("../assets/wordmark.png")),
     ("media-worker.js", "text/javascript; charset=utf-8", include_bytes!("../web/media-worker.js")),
     // Noise cancellation, run in the page (see THIRD_PARTY_NOTICES.md).
+    ("mic-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/mic-worklet.js")),
     ("gate-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/gate-worklet.js")),
     ("rnnoise-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/rnnoise-worklet.js")),
     ("rnnoise.wasm", "application/wasm", include_bytes!("../web/rnnoise.wasm")),
@@ -45,6 +46,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/style.css", get(|State(app): S| async move { asset(&app, "style.css") }))
         .route("/icon.png", get(|State(app): S| async move { asset(&app, "icon.png") }))
         .route("/wordmark.png", get(|State(app): S| async move { asset(&app, "wordmark.png") }))
+        .route("/mic-worklet.js", get(|State(app): S| async move { asset(&app, "mic-worklet.js") }))
         .route("/gate-worklet.js", get(|State(app): S| async move { asset(&app, "gate-worklet.js") }))
         .route("/rnnoise-worklet.js", get(|State(app): S| async move { asset(&app, "rnnoise-worklet.js") }))
         .route("/rnnoise.wasm", get(|State(app): S| async move { asset(&app, "rnnoise.wasm") }))
@@ -100,20 +102,17 @@ fn auth(app: &App, h: &HeaderMap) -> Option<User> {
     app.user_from_token(bearer(h)?)
 }
 
-// The invite page asks this from another site, to see whether the server is
-// there; nothing here is secret.
 async fn info(State(app): S) -> Response {
     let https = if app.https_on { app.cfg.https_port } else { None };
-    let open = [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
-    let info = Json(json!({
+    Json(json!({
         "app": "ma-servers",
         "version": VERSION,
         "name": *app.name.read().unwrap(),
         "setup": app.users.read().unwrap().is_empty(),
         "https_port": https,
         "max_upload_mb": app.cfg.max_upload_mb,
-    }));
-    (open, info).into_response()
+    }))
+    .into_response()
 }
 
 // ---- accounts -------------------------------------------------------------

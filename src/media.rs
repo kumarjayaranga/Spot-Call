@@ -99,6 +99,8 @@ struct Out {
     /// (when, acked by then), for the last few seconds.
     marks: VecDeque<(Instant, u64)>,
     flight: u64,
+    /// `used` of the queue that was last served.
+    turn: u64,
     to: HashSet<u64>,
     closed: bool,
 }
@@ -132,6 +134,7 @@ impl Peer {
                 acked: 0,
                 marks: VecDeque::new(),
                 flight: if voice { VOICE_FLIGHT } else { MIN_FLIGHT },
+                turn: 0,
                 to: HashSet::new(),
                 closed: false,
             }),
@@ -146,10 +149,12 @@ impl Peer {
     fn control(&self, m: Message) {
         let mut o = self.out.lock().unwrap();
         // Someone who stopped reading: these small messages must not pile up.
-        if o.control.len() > 2000 {
+        if o.closed || o.control.len() > 2000 {
             o.closed = true;
+            o.control.clear();
+        } else {
+            o.control.push_back(m);
         }
-        o.control.push_back(m);
         drop(o);
         self.wake.notify_one();
     }
@@ -194,7 +199,9 @@ impl Peer {
         if let Some(m) = o.control.pop_front() {
             return Ok(Some(m));
         }
-        if o.sent - o.acked >= o.flight {
+        // Voice: room for what each person sends in about half a second.
+        let flight = if self.voice { VOICE_FLIGHT.max(o.queues.len() as u64 * 16 * 1024) } else { o.flight };
+        if o.sent - o.acked >= flight {
             return Ok(None);
         }
         // The queue that had the least so far goes first.
@@ -203,6 +210,7 @@ impl Peer {
         };
         let it = q.items.pop_front().unwrap();
         q.bytes -= it.data.len();
+        o.turn = q.used;
         q.used += it.data.len() as u64;
         o.sent += it.data.len() as u64;
         Ok(Some(Message::Binary(it.data.to_vec())))
@@ -226,12 +234,10 @@ impl Peer {
         let mut guard = self.out.lock().unwrap();
         let o = &mut *guard;
         // A queue that was empty must not catch up on what it did not use.
-        let floor = o.queues.values().filter(|q| !q.items.is_empty()).map(|q| q.used).min();
+        let turn = o.turn;
         let q = o.queues.entry((from, kind == CAMERA)).or_insert_with(|| Queue { need_key: true, ..Queue::default() });
         if q.items.is_empty() {
-            if let Some(f) = floor {
-                q.used = q.used.max(f);
-            }
+            q.used = q.used.max(turn);
         }
         if video {
             if !o.view {
@@ -301,7 +307,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
     me.tell(json!({ "t": "opened" }));
 
     let writer = me.clone();
-    let out = tokio::spawn(async move {
+    let mut out = tokio::spawn(async move {
         loop {
             match writer.next() {
                 Err(()) => break,
@@ -320,7 +326,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
     let mut asked: HashMap<(u8, u8), Instant> = HashMap::new();
     // Pages ask for the time every 2 seconds, so silence means they are gone.
     // `out` ends when this connection was replaced or its owner signed out.
-    while !out.is_finished() {
+    while !out.is_finished() && !me.out.lock().unwrap().closed {
         let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(30), stream.next()).await else { break };
         match msg {
             Message::Text(t) => match serde_json::from_str::<In>(&t) {
@@ -362,7 +368,10 @@ async fn run(socket: WebSocket, app: Arc<App>) {
         }
     }
     me.close();
-    let _ = timeout(Duration::from_secs(2), out).await;
+    if timeout(Duration::from_secs(2), &mut out).await.is_err() {
+        // Stuck in sending to someone who does not read: let go of it all.
+        out.abort();
+    }
     let mut m = app.media.lock().unwrap();
     if m.get(&(conn, voice)).is_some_and(|p| Arc::ptr_eq(p, &me)) {
         m.remove(&(conn, voice));

@@ -31,13 +31,14 @@
   .fine a { color: var(--muted); }
   .bad { color: #ff6b61; }
   .note { margin: 12px 0 0; font-size: 14px; }
-  .btn:disabled { opacity: .7; cursor: default; }
+  h1:focus { outline: none; }
+  .btn[aria-disabled=true] { opacity: .7; cursor: default; }
   .link { padding: 0; border: 0; background: none; color: var(--text); font: inherit; text-decoration: underline; cursor: pointer; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<main>
+<main aria-live="polite">
   <img class="logo" src="icon.png" alt="">
   <img class="word" src="wordmark.png" alt="Spot">
 
@@ -58,11 +59,13 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></svg>
       <span>Join in browser</span>
     </button>
+    <p class="or" id="again">Have Spot already? <button class="link" id="openBtn" type="button">Open it</button></p>
     <p class="note bad" id="webNote" role="alert" hidden></p>
     <ol id="steps" hidden>
       <li>Open <b>Spot.exe</b> from your downloads. If Windows warns that it is not signed, choose <b>More info</b>, then <b>Run anyway</b>.</li>
       <li>Click <b>Install</b>.</li>
       <li>Spot asks <b>"Join the server from your invite link?"</b> Click <b>Yes</b>.</li>
+      <li>If it does not ask, paste the invite link into <b>Join a server</b>.</li>
     </ol>
   </section>
 
@@ -81,7 +84,13 @@ const $ = (id) => document.getElementById(id);
 const windows = /Windows NT/i.test(navigator.userAgent);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let code = '';
-function view(id) { for (const s of ['opening', 'choose', 'broken']) $(s).hidden = s !== id; }
+let first = true;
+function view(id) {
+  for (const s of ['opening', 'choose', 'broken']) $(s).hidden = s !== id;
+  // The button that was pressed may be gone: keep the keyboard's place.
+  if (!first) { const t = $(id).querySelector('h1'); t.tabIndex = -1; t.focus({ preventScroll: true }); }
+  first = false;
+}
 
 function start() {
   let raw = location.hash.slice(1);
@@ -92,7 +101,7 @@ function start() {
   code = 'spot-' + m[1];
   $('webNote').hidden = $('steps').hidden = true;
   // Spot is a Windows program; anywhere else the browser is the way in.
-  $('getBtn').hidden = !windows;
+  $('getBtn').hidden = $('again').hidden = !windows;
   $('webBtn').classList.toggle('primary', !windows);
   if (windows) openSpot(); else view('choose');
 }
@@ -104,8 +113,10 @@ let tries = 0;
 async function openSpot() {
   const mine = ++tries;
   view('opening');
+  // Opened in a background tab: wait until someone looks at it.
+  while (document.hidden) { await sleep(200); if (mine !== tries) return; }
   let opened = false;
-  const seen = () => { opened = true; };
+  const seen = (e) => { if (e.type !== 'visibilitychange' || document.hidden) opened = true; };
   addEventListener('blur', seen); addEventListener('pagehide', seen); document.addEventListener('visibilitychange', seen);
   if (/Firefox/i.test(navigator.userAgent)) {
     // Firefox would replace the page with an error when there is no Spot.
@@ -116,7 +127,10 @@ async function openSpot() {
   } else location.href = 'spot://join/' + code;
   for (let i = 0; i < 25 && !opened; i++) await sleep(100);
   removeEventListener('blur', seen); removeEventListener('pagehide', seen); document.removeEventListener('visibilitychange', seen);
-  if (!opened && mine === tries) view('choose');
+  // Back on this page for 2 seconds: the question was refused, or it was
+  // something else that took the focus.
+  for (let here = 0; opened && here < 10; here = document.hasFocus() && !document.hidden ? here + 1 : 0) { await sleep(200); if (mine !== tries) return; }
+  if (mine === tries) view('choose');
 }
 
 // ---- joining in the browser ----
@@ -136,33 +150,38 @@ async function ask(url, ms, headers) {
 // What the record says: the web address, '' when the host has none, null
 // when there is no record at all.
 async function lookUp() {
-  const q = '?type=TXT&name=' + recordName(code.slice(5));
-  const answers = await Promise.all(['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve']
-    .map((u) => ask(u + q, 6000, { accept: 'application/dns-json' })));
+  const q = '?type=TXT&name=' + recordName(code.slice(5)), json = { accept: 'application/dns-json' };
+  // The service that keeps the records first: others can have an old copy.
+  let answers = [await ask('https://dns.iroh.link/dns-query' + q, 6000, json)];
+  if (!answers[0]) answers = await Promise.all(['https://dns.google/resolve', 'https://cloudflare-dns.com/dns-query'].map((u) => ask(u + q, 6000, json)));
   let known = null;
   for (const a of answers) {
     for (const r of (a && a.Answer) || []) {
       if (known === null) known = '';
       const m = /\bweb=([a-z0-9-]{1,63})(?:"|\s|$)/.exec(r.data || '');
-      if (m) known = 'https://' + m[1] + '.trycloudflare.com';
+      if (m) return 'https://' + m[1] + '.trycloudflare.com';
     }
   }
   return known;
 }
 async function joinWeb() {
   const btn = $('webBtn'), label = btn.querySelector('span'), note = $('webNote');
-  btn.disabled = true; note.hidden = true; label.textContent = 'Looking for the server…';
+  if (btn.getAttribute('aria-disabled') === 'true') return;
+  const ready = () => { btn.removeAttribute('aria-disabled'); label.textContent = 'Join in browser'; };
+  btn.setAttribute('aria-disabled', 'true'); note.hidden = true; label.textContent = 'Looking for the server…';
   let found = null;
-  // A host that has just started needs up to a minute to be found.
-  for (let i = 0; i < 4; i++) {
+  // A host that has just started needs up to a minute to be ready.
+  const begun = Date.now();
+  for (let i = 0; i < 4 || (found !== null && Date.now() - begun < 75000); i++) {
+    if (i) await sleep(2500);
+    if (i === 4) label.textContent = 'Waiting for the server to be ready…';
     const at = await lookUp();
     if (at !== null) found = at;
     const info = at && await ask(at + '/api/info', 8000);
-    if (info && info.app === 'ma-servers') { label.textContent = 'Joining…'; location.href = at + '/#join'; await sleep(8000); break; }
-    if (i < 3) await sleep(2500);
+    if (info && info.app === 'ma-servers') { label.textContent = 'Joining…'; location.href = at + '/#join'; await sleep(8000); return ready(); }
   }
-  btn.disabled = false; label.textContent = 'Join in browser';
-  note.textContent = found === '' ? 'The host is online, but not ready for browsers. Their Spot may be an older version, or still starting. Try again in a minute, or use Spot.'
+  ready();
+  note.textContent = found === '' ? 'This server cannot be joined in a browser right now. Your friend\'s Spot may be closed, still starting, or an older version. Ask them to open or update Spot, then try again.'
     : 'The server is not online right now. Ask your friend to open Spot, then try again.';
   note.hidden = false;
 }
@@ -178,6 +197,7 @@ async function copy(text) {
 // the first time it starts.
 $('getBtn').addEventListener('click', () => { copy(code); $('steps').hidden = false; });
 $('webBtn').addEventListener('click', joinWeb);
+$('openBtn').addEventListener('click', openSpot);
 $('otherBtn').addEventListener('click', () => { tries++; view('choose'); });
 start();
 addEventListener('hashchange', start);

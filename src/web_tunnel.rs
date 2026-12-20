@@ -15,6 +15,7 @@
 use crate::store::Res;
 use crate::{util, App};
 use axum::extract::{ConnectInfo, Request};
+use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::Router;
@@ -60,7 +61,13 @@ async fn as_guest(mut req: Request, next: Next) -> Response {
     let part = |i: usize| u16::from_be_bytes([h[i], h[i + 1]]);
     let ip = Ipv6Addr::new(GUESTS[0], GUESTS[1], GUESTS[2], GUESTS[3], part(0), part(2), part(4), part(6));
     req.extensions_mut().insert(ConnectInfo(SocketAddr::new(ip.into(), 0)));
-    next.run(req).await
+    // The invite page asks from another site whether the server is there.
+    let open = req.uri().path() == "/api/info";
+    let mut resp = next.run(req).await;
+    if open {
+        resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    resp
 }
 
 /// Starts the guests' listener and keeps the tunnel running for as long as
@@ -100,6 +107,7 @@ fn publish(app: &Weak<App>, name: Option<&str>) {
 }
 
 async fn run(app: &Weak<App>, dir: &Path, port: u16) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let exe = program(dir).await?;
     // Without this, a config file of the user's own tunnel would be used.
     let config = dir.join("empty.yml");
@@ -122,7 +130,10 @@ async fn run(app: &Weak<App>, dir: &Path, port: u16) -> Result<(), String> {
 
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut name: Option<String> = None;
+    let mut published = false;
     let mut check = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
+    // After sleep, not all the missed checks at once.
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failed = 0;
     let client = client()?;
     loop {
@@ -134,8 +145,16 @@ async fn run(app: &Weak<App>, dir: &Path, port: u16) -> Result<(), String> {
                         name = Some(n);
                     }
                 // The address is given out before anything is connected.
-                } else if line.contains("Registered tunnel connection") {
-                    publish(app, name.as_deref());
+                } else if !published && line.contains("Registered tunnel connection") {
+                    published = true;
+                    let n = name.as_deref().unwrap_or_default();
+                    // Nor can it be found at once, and who asks too early is
+                    // told "no such name" for the next minute.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    if !findable(&client, n).await {
+                        tokio::time::sleep(Duration::from_secs(16)).await;
+                    }
+                    publish(app, Some(n));
                 }
             }
             _ = check.tick() => {
@@ -167,6 +186,12 @@ fn tunnel_name(line: &str) -> Option<String> {
     fine.then(|| n.to_string())
 }
 
+async fn findable(client: &reqwest::Client, name: &str) -> bool {
+    let url = format!("https://dns.google/resolve?type=A&name={name}.trycloudflare.com");
+    let Ok(r) = client.get(url).timeout(Duration::from_secs(5)).send().await else { return false };
+    r.text().await.is_ok_and(|t| t.contains("\"Answer\""))
+}
+
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(concat!("Spot/", env!("CARGO_PKG_VERSION")))
@@ -180,7 +205,6 @@ fn client() -> Result<reqwest::Client, String> {
 /// The path of `cloudflared`, downloading it the first time.
 async fn program(dir: &Path) -> Result<PathBuf, String> {
     let Some((file, url, sha)) = PROGRAM else { return Ok(PathBuf::from("cloudflared")) };
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(file);
     let p = path.clone();
     // Checked at every start too: the file lies in a folder that other
