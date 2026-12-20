@@ -33,6 +33,8 @@ let small = false;
 const HELD = 3; // pictures given to the encoder that have not come out yet
 const STUCK = 2000; // ms without one coming out, before it is set up again
 let view = true, direct = false;
+// Listen to the call independently of the pictures the viewer chooses.
+let watch = { cam: [], screen: [] };
 // A second copy of this worker, with its own connection, carries voice for
 // people whose PCs cannot reach each other directly: live, so late sound is
 // left out instead of kept.
@@ -76,13 +78,18 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   got = 0; // frames can arrive before the first clock answer
   const me = ws;
-  me.onopen = () => me.send(JSON.stringify({ t: 'open', key, voice }));
+  me.onopen = () => me.send(JSON.stringify({ t: 'open', key, voice, watch: voice ? undefined : watch }));
   me.onmessage = (e) => {
     if (me !== ws) return;
     if (typeof e.data !== 'string') return onBinary(e.data);
     const m = JSON.parse(e.data);
     if (m.t === 'clock') { onClock(m); if (!open) ready(); }
-    else if (m.t === 'opened') { clocks = []; ways = [Infinity, Infinity]; wayAt = now(); way = trip = 0; askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); if (voice) tell({ t: 'to', users: to }); }
+    else if (m.t === 'opened') {
+      clocks = []; ways = [Infinity, Infinity]; wayAt = now(); way = trip = 0;
+      askClock(); askClock();
+      if (!view) tell({ t: 'view', on: false, watch });
+      if (voice) tell({ t: 'to', users: to });
+    }
     else if (m.t === 'key') { const c = casts.get(m.kind); if (c) c.wantKey = true; }
     else if (m.t === 'pressure') { const c = casts.get(m.kind); if (c) c.pressed = now(); }
     else if (m.t === 'skipped' || m.t === 'viewerslow') post(m);
@@ -90,6 +97,7 @@ function connect() {
   me.onclose = () => {
     if (me !== ws) return;
     open = false; ws = null;
+    if (voice) { voiceIn.clear(); voiceBytes = 0; }
     out.length = 0; outBytes = 0; flying.length = 0;
     if (!stopped) setTimeout(connect, Math.min(5000, 300 * 2 ** retry++));
   };
@@ -397,7 +405,10 @@ function startSound(stream, bitrate) {
       new Uint8Array(buf, HEAD).set(info);
       c.copyTo(new Uint8Array(buf, HEAD + info.length));
       if (!voice) push(buf, at, false, SOUND);
-      else if (open && to.length && ws.bufferedAmount < 16384) ws.send(buf);
+      else if (open && to.length && ws.bufferedAmount < 16384) {
+        ws.send(buf);
+        voiceBytes += c.byteLength; // one Opus upload, however many listeners
+      }
     },
     error: () => {},
   });
@@ -441,7 +452,11 @@ function onBinary(buf) {
   ws.send(a);
   if (voice) return onVoice(d, buf);
   if (offset == null) return;
-  const kind = d.getUint8(1), uid = d.getUint32(4, true), k = uid + '|' + (kind === CAMERA ? 'cam' : 'screen');
+  const kind = d.getUint8(1), uid = d.getUint32(4, true), what = kind === CAMERA ? 'cam' : 'screen';
+  // ACK in-flight frames above, but never decode a deselected picture or
+  // its shared sound, even when connected to a host without filtering.
+  if (!watch[what].includes(uid) || (!view && kind !== SOUND)) return;
+  const k = uid + '|' + what;
   let s = shows.get(k);
   if (!s) shows.set(k, s = new Show(uid, kind === CAMERA ? CAMERA : SCREEN));
   const il = d.getUint16(20, true);
@@ -451,8 +466,35 @@ function onBinary(buf) {
 }
 
 const voices = new Map(); // uid -> decoder
+let voiceBytes = 0;
+const voiceIn = new Map();
+// Measure encoded audio here, before decoding. The relay may skip late
+// frames, so sequence gaps are missing audio, not WebRTC packet loss.
+function countVoice(uid, d, bytes) {
+  const arrival = now(), at = d.getFloat64(12, true);
+  const share = d.getUint16(22, true), num = d.getUint32(8, true);
+  let s = voiceIn.get(uid);
+  if (!s) {
+    s = { bytes: 0, gaps: null, jitter: null };
+    voiceIn.set(uid, s);
+  }
+  const step = (num - s.num) >>> 0; // also handles wraparound
+  if (share === s.share && step > 0 && step < 1000 && arrival - s.arrival < 2000 && at > s.at && at - s.at < 2000) {
+    s.gaps = (s.gaps ?? 0) + step - 1;
+    // Smoothed variation in transit time, in ms. Clock offsets cancel.
+    const variation = Math.abs((arrival - s.arrival) - (at - s.at));
+    const prev = s.jitter ?? 0;
+    s.jitter = prev + (variation - prev) / 16;
+  } else {
+    s.jitter = null;
+  }
+  s.bytes += bytes;
+  s.share = share; s.num = num; s.arrival = arrival; s.at = at;
+}
 function onVoice(d, buf) {
   const uid = d.getUint32(4, true);
+  const data = new Uint8Array(buf, HEAD + d.getUint16(20, true));
+  countVoice(uid, d, data.byteLength);
   let dec = voices.get(uid);
   if (!dec || dec.state === 'closed') {
     dec = new AudioDecoder({
@@ -467,7 +509,7 @@ function onVoice(d, buf) {
     dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
     voices.set(uid, dec);
   }
-  dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: d.getFloat64(12, true) * 1000, data: new Uint8Array(buf, HEAD + d.getUint16(20, true)) }));
+  dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: d.getFloat64(12, true) * 1000, data }));
 }
 
 class Show {
@@ -665,6 +707,19 @@ setInterval(() => {
 let lastStats = now();
 setInterval(() => {
   const t = now(), secs = (t - lastStats) / 1000; lastStats = t;
+  if (secs <= 0) return;
+  if (voice) {
+    const receiving = {};
+    for (const [uid, s] of voiceIn) {
+      if (!s.bytes) { voiceIn.delete(uid); continue; }
+      receiving[uid] = { bps: s.bytes * 8 / secs, gaps: s.gaps, jitter: s.jitter };
+      s.bytes = 0; s.gaps = null;
+    }
+    post({ t: 'voiceStats', receiving, sending: voiceBytes ? voiceBytes * 8 / secs : null,
+      rtt: open && clocks.length ? clocks[clocks.length - 1].rtt : null });
+    voiceBytes = 0;
+    return;
+  }
   const sending = {}, showing = {};
   for (const c of casts.values()) {
     const side = c.rot % 180 !== 0;
@@ -687,7 +742,12 @@ self.onmessage = (e) => {
     // Live from now on: what still waits here is old already.
     if (!late && out.length) { out.length = 0; outBytes = 0; for (const c of casts.values()) c.wantKey = true; }
   }
-  else if (m.t === 'to') { to = m.users; tell({ t: 'to', users: to }); }
+  else if (m.t === 'to') {
+    to = m.users;
+    for (const uid of voiceIn.keys()) if (!to.includes(uid)) voiceIn.delete(uid);
+    if (!to.length) voiceBytes = 0;
+    tell({ t: 'to', users: to });
+  }
   else if (m.t === 'send') {
     const old = casts.get(m.kind);
     if (old) old.stop();
@@ -716,7 +776,14 @@ self.onmessage = (e) => {
   else if (m.t === 'unsendsound') stopSound();
   else if (m.t === 'out') { const s = shows.get(m.k); if (s) s.writer = m.writable.getWriter(); }
   else if (m.t === 'unshow') { const s = shows.get(m.k); if (s) { s.stop(); shows.delete(m.k); } }
-  else if (m.t === 'view') { if (view !== m.on) { view = m.on; tell({ t: 'view', on: view }); } }
+  else if (m.t === 'view') {
+    view = m.on;
+    if (m.watch) watch = m.watch;
+    for (const [k, s] of shows) {
+      if (!watch[s.kind === CAMERA ? 'cam' : 'screen'].includes(s.uid)) { s.stop(); shows.delete(k); }
+    }
+    tell({ t: 'view', on: view, watch });
+  }
   else if (m.t === 'close') {
     stopped = true;
     for (const c of [...casts.values()]) c.stop();

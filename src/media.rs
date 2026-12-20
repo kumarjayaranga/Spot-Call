@@ -5,7 +5,7 @@
 //! once, at exactly the chosen size and frame rate, and it travels over a
 //! connection that never loses data (one WebSocket at `/media` per person
 //! in a call). A slow network then adds delay. This module passes the
-//! frames on to everyone in the same voice channel, with a queue for each
+//! frames on to viewers in the same voice channel, with a queue for each
 //! viewer, so one slow viewer does not hold up the others.
 //!
 //! How far a viewer may fall behind is the sender's choice and comes with
@@ -40,6 +40,7 @@ const LONG: u8 = 8;
 
 /// Kinds: 1 camera, 2 screen, 3 the screen's sound, 4 voice.
 const CAMERA: u8 = 1;
+const SCREEN: u8 = 2;
 const SOUND: u8 = 3;
 const VOICE: u8 = 4;
 
@@ -85,6 +86,18 @@ const VOICE_FLIGHT: u64 = 32 * 1024;
 const VOICE_OLD_MS: f64 = 500.0;
 
 #[derive(Deserialize)]
+struct Watch {
+    cam: HashSet<u64>,
+    screen: HashSet<u64>,
+}
+
+impl Watch {
+    fn includes(&self, from: u64, camera: bool) -> bool {
+        if camera { self.cam.contains(&from) } else { self.screen.contains(&from) }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum In {
     /// First message: the key from the main connection's `ready`.
@@ -94,11 +107,14 @@ enum In {
         /// each other directly.
         #[serde(default)]
         voice: bool,
+        /// Older clients omit this and receive every stream. An empty
+        /// selection on a new client's very first message means none.
+        watch: Option<Watch>,
     },
     /// Asks for this server's time.
     Clock { c: f64 },
     /// Whether the call view is open. Closed, only sound is sent.
-    View { on: bool },
+    View { on: bool, watch: Option<Watch> },
     /// Who needs this person's voice through the host.
     To { users: HashSet<u64> },
 }
@@ -129,6 +145,7 @@ struct Out {
     control: VecDeque<Message>,
     queues: HashMap<(u64, bool), Queue>,
     view: bool,
+    watch: Option<Watch>,
     sent: u64,
     acked: u64,
     /// (when, acked by then), for the last few seconds.
@@ -172,7 +189,7 @@ pub struct Peer {
 }
 
 impl Peer {
-    fn new(uid: u64, voice: bool) -> Self {
+    fn new(uid: u64, voice: bool, watch: Option<Watch>) -> Self {
         Peer {
             uid,
             voice,
@@ -180,6 +197,7 @@ impl Peer {
                 control: VecDeque::new(),
                 queues: HashMap::new(),
                 view: true,
+                watch,
                 sent: 0,
                 acked: 0,
                 marks: VecDeque::new(),
@@ -194,6 +212,27 @@ impl Peer {
                 closed: false,
             }),
             wake: Notify::new(),
+        }
+    }
+
+    fn view(&self, on: bool, watch: Option<Watch>) {
+        if self.voice {
+            return;
+        }
+        let mut o = self.out.lock().unwrap();
+        o.view = on;
+        if let Some(w) = watch {
+            // Screen picture and its audio share a queue. Discard both the
+            // moment a viewer stops, even if they are far behind live.
+            o.queues.retain(|&(from, camera), _| w.includes(from, camera));
+            o.watch = Some(w);
+        }
+        if !on {
+            for q in o.queues.values_mut() {
+                q.items.retain(|i| !i.video);
+                q.bytes = q.items.iter().map(|i| i.data.len()).sum();
+                q.need_key = true;
+            }
         }
     }
 
@@ -312,6 +351,9 @@ impl Peer {
         let mut skipped = 0.0;
         let mut guard = self.out.lock().unwrap();
         let o = &mut *guard;
+        if o.watch.as_ref().is_some_and(|w| !w.includes(from, kind == CAMERA)) {
+            return Push::Ok;
+        }
         // A queue that was empty must not catch up on what it did not use.
         let turn = o.turn;
         let q = o.queues.entry((from, kind == CAMERA)).or_insert_with(|| Queue { need_key: true, ..Queue::default() });
@@ -401,9 +443,9 @@ pub async fn handler(ws: WebSocketUpgrade, State(app): State<Arc<App>>) -> Respo
 
 async fn run(socket: WebSocket, app: Arc<App>) {
     let (mut sink, mut stream) = socket.split();
-    let (key, voice) = match timeout(Duration::from_secs(15), stream.next()).await {
+    let (key, voice, watch) = match timeout(Duration::from_secs(15), stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<In>(&t) {
-            Ok(In::Open { key, voice }) => (key, voice),
+            Ok(In::Open { key, voice, watch }) => (key, voice, watch),
             _ => return,
         },
         _ => return,
@@ -414,7 +456,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
         let _ = sink.close().await;
         return;
     };
-    let me = Arc::new(Peer::new(uid, voice));
+    let me = Arc::new(Peer::new(uid, voice, watch));
     if let Some(old) = app.media.lock().unwrap().insert((conn, voice), me.clone()) {
         old.close();
     }
@@ -451,17 +493,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
                     me.tell(json!({ "t": "clock", "c": c, "s": clock_ms() }));
                 }
                 Ok(In::To { users }) => me.out.lock().unwrap().to = users,
-                Ok(In::View { on }) => {
-                    let mut o = me.out.lock().unwrap();
-                    o.view = on;
-                    if !on {
-                        for q in o.queues.values_mut() {
-                            q.items.retain(|i| !i.video);
-                            q.bytes = q.items.iter().map(|i| i.data.len()).sum();
-                            q.need_key = true;
-                        }
-                    }
-                }
+                Ok(In::View { on, watch }) => me.view(on, watch),
                 _ => {}
             },
             Message::Binary(b) if b.first() == Some(&ACK) && b.len() == 9 => {
@@ -535,7 +567,7 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
     // (255 is no lane: the time of the last such message.)
     if slow && asked.get(&(kind, 255)).is_none_or(|t| t.elapsed() > Duration::from_millis(200)) {
         asked.insert((kind, 255), Instant::now());
-        me.tell(json!({ "t": "pressure", "kind": if kind == SOUND { 2 } else { kind } }));
+        me.tell(json!({ "t": "pressure", "kind": if kind == SOUND { SCREEN } else { kind } }));
     }
     // Someone new is watching. At most one extra full picture a second:
     // they are large, and everyone gets them.
@@ -558,5 +590,69 @@ pub fn tidy(app: &App) {
         }
         let mine = voice.get(&p.uid).filter(|s| s.conn == conn).map(|s| s.channel);
         p.out.lock().unwrap().queues.retain(|(from, _), _| mine.is_some() && voice.get(from).map(|s| s.channel) == mine);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(message: &str) -> Peer {
+        let In::Open { voice, watch, .. } = serde_json::from_str(message).unwrap() else { panic!() };
+        Peer::new(1, voice, watch)
+    }
+
+    fn send(p: &Peer, from: u64, kind: u8, key: bool) -> Push {
+        p.push(from, kind, key, clock_ms() as f64, &Arc::new(vec![0; HEAD + 1]))
+    }
+
+    #[test]
+    fn video_is_opt_in_and_stopping_discards_queued_audio_and_pictures() {
+        let p = open(r#"{"t":"open","key":"test","watch":{"cam":[],"screen":[]}}"#);
+        for kind in [CAMERA, SCREEN, SOUND] {
+            assert!(matches!(send(&p, 2, kind, true), Push::Ok));
+        }
+        assert!(p.out.lock().unwrap().queues.is_empty());
+        let In::View { on, watch } =
+            serde_json::from_str(r#"{"t":"view","on":true,"watch":{"cam":[3],"screen":[2]}}"#).unwrap()
+        else { panic!() };
+        p.view(on, watch);
+        for uid in [2, 3] {
+            for kind in [CAMERA, SCREEN, SOUND] {
+                send(&p, uid, kind, true);
+            }
+        }
+        {
+            let o = p.out.lock().unwrap();
+            assert_eq!(o.queues.len(), 2);
+            assert_eq!(o.queues[&(2, false)].items.len(), 2);
+            assert_eq!(o.queues[&(3, true)].items.len(), 1);
+        }
+        p.view(true, Some(Watch { cam: [3].into(), screen: HashSet::new() }));
+        send(&p, 2, SOUND, true);
+        assert_eq!(p.out.lock().unwrap().queues.len(), 1);
+        p.view(true, Some(Watch { cam: [3].into(), screen: [2].into() }));
+        assert!(matches!(send(&p, 2, SCREEN, false), Push::NeedKey));
+        assert!(matches!(send(&p, 3, CAMERA, false), Push::Ok));
+        p.view(false, None);
+        send(&p, 2, SOUND, true);
+        send(&p, 3, SOUND, true);
+        let o = p.out.lock().unwrap();
+        assert_eq!(o.queues.len(), 2);
+        assert_eq!(o.queues[&(2, false)].items.len(), 1);
+        assert!(o.queues[&(3, true)].items.is_empty());
+    }
+
+    #[test]
+    fn legacy_viewers_and_relay_voice_are_independent_of_watch_controls() {
+        let old = open(r#"{"t":"open","key":"test"}"#);
+        send(&old, 2, SCREEN, true);
+        send(&old, 2, SOUND, true);
+        send(&old, 2, CAMERA, true);
+        assert_eq!(old.out.lock().unwrap().queues.len(), 2);
+        let voice = open(r#"{"t":"open","key":"test","voice":true}"#);
+        voice.view(false, Some(Watch { cam: HashSet::new(), screen: HashSet::new() }));
+        send(&voice, 2, VOICE, false);
+        assert_eq!(voice.out.lock().unwrap().queues[&(2, false)].items.len(), 1);
     }
 }

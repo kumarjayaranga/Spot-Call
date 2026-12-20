@@ -98,7 +98,7 @@ const ipc = (msg) => { try { window.ipc.postMessage(msg); } catch { /* not in th
 const savedPrefs = LS.get('prefs', {}) || {};
 const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
-  voiceQ: 'standard', nc: 'strong', enhance: true, ec: true, agc: true,
+  voiceQ: 'standard', nc: 'strong', enhance: true, ec: true, agc: true, callVolume: 100,
   cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
   screenRes: '1080', screenFps: 30, screenAudio: true, onlyVideo: false, hideIp: false, late: 10,
 }, savedPrefs);
@@ -286,6 +286,7 @@ const V = {
   onDevices: null,     // refills the device lists while Settings is open
   gen: 0,              // bumped on every teardown, so a late camera/screen answer can tell the call is gone
   stage: false,        // the call view is showing instead of the chat
+  watching: { cam: new Set(), screen: new Set() }, // only for the current call and share
   focus: null,         // key of the tile shown large, or null for the grid
   tiles: new Map(),    // key ('u<id>' person, 's<id>' screen) -> { el, video, av, label, ... }
 };
@@ -1938,12 +1939,26 @@ function settingsDialog(section) {
 
   // ---- Voice ----
   function voice(pane) {
+    const level = h('output');
+    const volume = h('input', { type: 'range', class: 'vol', min: 0, max: 300, step: 5, value: callVolume(), 'aria-label': 'Call volume' });
+    const reset = h('button', { class: 'link', type: 'button', onclick: () => { volume.value = 100; volume.oninput(); volume.focus(); } }, 'Reset');
+    const showVolume = () => {
+      level.textContent = volume.value + '%';
+      volume.setAttribute('aria-valuetext', level.textContent);
+      volume.style.setProperty('--p', (Number(volume.value) / 3) + '%');
+      reset.hidden = Number(volume.value) === 100;
+    };
+    volume.oninput = () => { setCallVolume(Number(volume.value)); showVolume(); };
+    showVolume();
     const hideRow = switchRow('Hide my IP in calls', 'Other people in a call cannot see your IP address: your voice goes through the host instead of straight to them, as camera and screen always do. Changing this during a call reconnects you and stops your camera and screen share.', 'hideIp', () => {
       // Open connections already gave the address away or use the old path: start over.
       const id = V.channel;
       if (id) { voiceLeave(); voiceJoin(id); }
     });
     pane.append(
+      card('Playback',
+        h('div', { class: 'pop-vol' }, h('span', null, 'Call volume'), reset, level), volume,
+        note('Adjusts voices and shared audio for you.' + (/Android/i.test(navigator.userAgent) ? ' On Android, press the volume keys while someone is speaking.' : ''))),
       card('Microphone',
         h('label', { class: 'set-row' }, words('Microphone', 'The device your voice is recorded with.'), micSel),
         h('div', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, 'Check your microphone'), testNote), testBtn),
@@ -1979,7 +1994,7 @@ function settingsDialog(section) {
         note('Everyone gets exactly this size and frame rate. You send it once, and the host passes it on to each person, so the host needs the fastest upload. A camera that cannot reach the chosen setting sends its best.')),
       delayCard(),
       card('Call stats',
-        switchRow('Show call stats', 'Shows on each tile in a call: picture size, frames per second, data rate and delay, and for voice its lag, packet loss, jitter and whether it goes direct or through a relay.', 'stats', statsLoop)));
+        switchRow('Show call stats', 'Shows picture quality, delay and voice connection stats. For voice through the host, RTT measures the round trip to the host and gaps count missing audio frames.', 'stats', statsLoop)));
   }
 
   // ---- Screen share ----
@@ -2057,7 +2072,15 @@ function settingsDialog(section) {
     const state = h('small', { 'aria-live': 'polite' }, '');
     const fill = h('i');
     const bar = h('div', { class: 'level', hidden: true }, fill);
-    const act = h('button', { class: 'btn primary', type: 'button', hidden: true, onclick: () => ipc('app:update:install') }, 'Update now');
+    // Older desktops can only restart from a trusted page. Newer Windows
+    // builds can also ask the user for native confirmation on a joined server.
+    const needsHome = (u) => u?.state === 'ready' && !u.canSet && !u.canAskRestart;
+    const act = h('button', { class: 'btn primary', type: 'button', hidden: true, onclick: () => {
+      if (!needsHome(window.__spotUpdate)) return ipc('app:update:install');
+      const home = () => { close(); ipc('home'); };
+      if (V.channel || V.joining) confirmBox('Leave the call?', 'Going to the start screen disconnects this call. Choose “Restart now” there to finish updating.', 'Leave call', home);
+      else home();
+    } }, 'Update now');
     // The program may answer a check at once with the same state (it asks at
     // most every few seconds), so the click itself shows "Checking" briefly.
     let asking = 0;
@@ -2083,6 +2106,7 @@ function settingsDialog(section) {
         : st === 'checking' || (asking && (st === 'idle' || st === 'error')) ? 'Checking for updates…'
         : st === 'available' ? latest + ' is available.'
         : st === 'downloading' ? 'Downloading ' + latest + '… ' + pct + '%'
+        : needsHome(u) ? latest + ' is downloaded. Choose “Restart now” on Spot’s start screen.'
         : st === 'ready' ? latest + ' is downloaded. Restart to finish.'
         : st === 'error' ? 'Could not update.' + (u.error ? ' ' + String(u.error).slice(0, 200) : '')
         // "checked" is only sent once a check has worked since the program started.
@@ -2092,7 +2116,8 @@ function settingsDialog(section) {
       fill.style.width = pct + '%';
       act.hidden = !(st === 'available' || st === 'ready');
       // A copy that is not installed cannot replace itself: the program opens the download page instead.
-      act.textContent = st === 'ready' ? 'Restart to finish' : loose ? 'Get it' : 'Update now';
+      act.textContent = needsHome(u) ? 'Open start screen' : st === 'ready' ? 'Restart to finish'
+        : loose ? 'Get it' : u?.canSet ? 'Update now' : 'Download';
       check.disabled = !ok || !!asking || st === 'checking' || st === 'downloading' || st === 'ready';
       auto.checked = ok && !!u.auto && !loose;
       auto.disabled = !ok || !u.canSet || loose;
@@ -2297,8 +2322,23 @@ const micConstraints = () => {
 const openMic = () => navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
 const stopStream = (s) => { if (s) s.getTracks().forEach((t) => t.stop()); };
 
-// One sound engine per call. Everything heard goes through `V.bus`, a limiter,
-// so a voice turned up to 300% gets louder without crackling.
+// Playback gain is independent of the microphone and each person's volume.
+// Keep the limiter after the gain, including for quiet Android calls.
+function callVolume() {
+  return vol300(prefs.callVolume);
+}
+function setCallVolume(value) {
+  prefs.callVolume = vol300(Number(value));
+  LS.set('prefs', prefs);
+  if (V.bus) {
+    if (prefs.callVolume === 0) V.bus.gain.setValueAtTime(0, V.ctx.currentTime);
+    else V.bus.gain.setTargetAtTime(prefs.callVolume / 100, V.ctx.currentTime, 0.01);
+  }
+  applyHearing(); // the plain audio element fallback uses its own volume
+  if (V.ctx && !ctxLive(V.ctx)) wake(V.ctx).then(applyHearing);
+}
+
+// One sound engine per call.
 function audioCtx() {
   if (V.ctx) return V.ctx;
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -2309,6 +2349,7 @@ function audioCtx() {
     let ctx;
     try { ctx = new AC({ latencyHint: 'interactive', sampleRate: 48000 }); } catch { ctx = new AC({ latencyHint: 'interactive' }); }
     const bus = ctx.createGain();
+    bus.gain.value = callVolume() / 100;
     const lim = ctx.createDynamicsCompressor();
     lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.002; lim.release.value = 0.12;
     // The compressor node adds its own make-up gain (about 1.7 dB here); take it off again.
@@ -2616,8 +2657,8 @@ function applyEar(uid, ear) {
   const web = !!ear.gain && ctxLive(V.ctx);
   if (ear.gain) ear.gain.gain.value = web ? vol : 0;
   if (!ear.el) return; // through the host, see hubSound and hearRelayed
-  ear.el.muted = web || silent;
-  ear.el.volume = Math.min(1, vol);
+  ear.el.muted = web || silent || callVolume() === 0;
+  ear.el.volume = Math.min(1, vol * callVolume() / 100);
 }
 function applyHearing() {
   for (const [uid, p] of V.peers) if (p.audio) applyEar(uid, p.audio);
@@ -2729,7 +2770,7 @@ async function tuneNow(p) {
 // nothing, so that they keep their size, frame rate and sharpness on any
 // network; a slow one adds delay (see media-worker.js and src/media.rs).
 const HUB_OLD = 'This browser cannot show or send camera and screen sharing. Use the Spot program, Chrome or Edge.';
-const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, notes: new Map() };
+const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, voiceStats: null, notes: new Map() };
 const hubUrl = () => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media';
 // Whether the worker can hand finished pictures straight to the player.
 const hubDirect = () => !!window.MediaStreamTrackGenerator && 'rotation' in VideoFrame.prototype;
@@ -2749,12 +2790,40 @@ function hubClose() {
   for (const k of ['stop1', 'stop2']) if (hub[k]) { hub[k](); hub[k] = null; }
   if (hub.mic) { hub.mic(); hub.mic = null; }
   if (hub.v) hub.v.postMessage({ t: 'close' });
-  hub.w = hub.v = hub.stats = null;
+  hub.w = hub.v = hub.stats = hub.voiceStats = null;
+  V.watching.cam.clear(); V.watching.screen.clear();
   for (const k of [...hub.shows.keys()]) hubDrop(k);
+  for (const uid of hub.ears.keys()) hubDrop(uid + '|screen');
   hub.notes.clear();
 }
-// With the call view closed, nobody looks: only sound is fetched.
-function hubView() { if (hub.w) hub.w.postMessage({ t: 'view', on: V.stage }); }
+// Switching to chat pauses pictures but keeps the sound of chosen shares.
+function hubView() {
+  if (hub.w) hub.w.postMessage({ t: 'view', on: V.stage,
+    watch: { cam: [...V.watching.cam], screen: [...V.watching.screen] } });
+}
+function isWatching(uid, what) { return V.watching[what].has(uid); }
+function setWatching(uid, what, on) {
+  if (uid === S.me || isWatching(uid, what) === on) return;
+  const v = vstate(uid);
+  if (on && (!V.channel || v?.channel !== V.channel || !(what === 'cam' ? v.video : v.screen))) return;
+  if (on && !hub.w) return toast(HUB_OLD, true);
+  if (on) V.watching[what].add(uid);
+  else stopWatching(uid, what);
+  hubView();
+  renderStage();
+}
+function stopWatching(uid, what) {
+  V.watching[what].delete(uid);
+  hubDrop(uid + '|' + what);
+  const k = (what === 'cam' ? 'u' : 's') + uid, tile = V.tiles.get(k);
+  if (tile) {
+    clearTimeout(tile.single);
+    if (isFull(tile)) leaveFull(tile);
+    tile.stats.hidden = true;
+    if (tile.quality) tile.quality.hidden = true;
+  }
+  if (V.focus === k) V.focus = null;
+}
 // A note that must not come back every few seconds.
 function hubNote(key, text, bad) {
   const t = Date.now();
@@ -2836,6 +2905,7 @@ function hubSendSound(track) {
 function hubMessage(m) {
   const k = m.uid + '|' + (m.kind === 1 ? 'cam' : 'screen');
   if (m.t === 'show') {
+    if (!isWatching(m.uid, m.kind === 1 ? 'cam' : 'screen')) return;
     hubDrop(k, true);
     if (hubDirect()) {
       const gen = new MediaStreamTrackGenerator({ kind: 'video' });
@@ -2864,7 +2934,9 @@ function hubMessage(m) {
       hub.w.postMessage({ t: 'drawn', k }); // the worker counts on it
     }
   } else if (m.t === 'took') { const took = hub['took' + m.kind]; if (took) took(); } else if (m.t === 'sound') hubSound(m);
-  else if (m.t === 'stats') { hub.stats = m; checkTurn(m.sending[1]); hubTidy(); if (needsStats()) statsTick(); }
+  // Only the one-second stats loop samples WebRTC. A worker update just
+  // before a timer tick would otherwise leave almost no time between reads.
+  else if (m.t === 'stats') { hub.stats = m; checkTurn(m.sending[1]); hubTidy(); }
   else if (m.t === 'skipped') {
     hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
   } else if (m.t === 'viewerslow') {
@@ -2893,6 +2965,15 @@ function hubDrop(k, quiet) {
 }
 // Forgets pictures of people who left or turned theirs off.
 function hubTidy() {
+  // A later share, even from the same person, needs a new choice.
+  let changed = false;
+  for (const what of ['cam', 'screen']) for (const uid of V.watching[what]) {
+    const v = vstate(uid);
+    if (v?.channel === V.channel && (what === 'cam' ? v.video : v.screen)) continue;
+    stopWatching(uid, what);
+    changed = true;
+  }
+  if (changed) hubView();
   for (const k of [...hub.shows.keys()]) {
     const [uid, what] = k.split('|'), v = vstate(Number(uid));
     if (!v || v.channel !== V.channel || !(what === 'cam' ? v.video : v.screen)) hubDrop(k);
@@ -2922,13 +3003,25 @@ function relayVoice(uid, tell) {
   if (tell) send({ t: 'signal', to: uid, data: { relay: true } });
   if (!hub.v && S.media) {
     const w = hub.v = new Worker('media-worker.js');
-    w.onmessage = (e) => { if (hub.v === w && e.data.t === 'voice') hearRelayed(e.data); };
+    w.onmessage = ({ data }) => {
+      if (hub.v !== w) return;
+      if (data.t === 'voice') hearRelayed(data);
+      else if (data.t === 'voiceStats') hub.voiceStats = { ...data, time: Date.now() };
+    };
     w.postMessage({ t: 'open', key: S.media, voice: true, url: hubUrl() });
     relayMic();
   }
   relayTo();
 }
-function relayTo() { if (hub.v) hub.v.postMessage({ t: 'to', users: [...V.peers].filter(([, p]) => p.relay).map(([uid]) => uid) }); }
+function relayTo() {
+  if (!hub.v) return;
+  const users = [...V.peers].filter(([, p]) => p.relay).map(([uid]) => uid);
+  if (hub.voiceStats) {
+    for (const id of Object.keys(hub.voiceStats.receiving)) if (!users.includes(Number(id))) delete hub.voiceStats.receiving[id];
+    if (!users.length) hub.voiceStats = null;
+  }
+  hub.v.postMessage({ t: 'to', users });
+}
 function relayMic() {
   if (hub.mic) { hub.mic(); hub.mic = null; }
   if (!hub.v || !V.sent) return;
@@ -2984,7 +3077,7 @@ const hubStream = (uid, what) => { const s = hub.shows.get(uid + '|' + what); re
 function hubSound(m) {
   const ctx = V.ctx, v = vstate(m.uid);
   // A share that just ended can still have sound on its way here.
-  if (!v || !v.screen || !ctx || !V.bus || ctx.state !== 'running') return;
+  if (!isWatching(m.uid, 'screen') || !v?.screen || !ctx || !V.bus || ctx.state !== 'running') return;
   let ear = hub.ears.get(m.uid);
   if (!ear) {
     ear = { key: 'sound', el: null, gain: ctx.createGain(), next: 0, rate: 1 };
@@ -3342,6 +3435,7 @@ function setStage(on) {
   if (!on) closeQuality();
   V.stage = on;
   hubView();
+  if (!on) statsLoop();
   $('#call').hidden = !on;
   $('#chat').hidden = on;
 }
@@ -3408,7 +3502,7 @@ function holdTurn(t) {
 function showTools(t) {
   t.el.classList.add('show');
   clearTimeout(t.idle);
-  t.idle = setTimeout(() => { if (!touchy() && t.tools.matches(':hover')) showTools(t); else t.el.classList.remove('show'); }, 2500);
+  t.idle = setTimeout(() => { if (!touchy() && (t.tools.matches(':hover') || t.watch?.matches?.(':hover'))) showTools(t); else t.el.classList.remove('show'); }, 2500);
 }
 // Which way the picture lies, after turning it by hand.
 function shape(t) {
@@ -3446,7 +3540,7 @@ function tileTouch(t) {
   const { el } = t, pts = new Map(); // fingers on the picture
   let dragged = false, start = null, touch = false, shown = false, tapped = -1e9;
   // (Not "contains": a button that changes its icon has let go of the one that was clicked.)
-  const own = (e) => e.composedPath().includes(t.tools);
+  const own = (e) => e.composedPath().includes(t.tools) || e.composedPath().includes(t.watch);
   const middle = () => {
     const [a, b] = [...pts.values()];
     return b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) } : { x: a.x, y: a.y, d: 0 };
@@ -3515,6 +3609,9 @@ function tileTouch(t) {
 // Creates a tile once and then only updates it, so its video never restarts.
 function tile(k, uid, f) {
   const screen = k[0] === 's', mine = uid === S.me;
+  const what = screen ? 'screen' : 'cam';
+  const offered = !mine && !!(screen ? f.screen : f.video);
+  const watching = offered && isWatching(uid, what);
   let t = V.tiles.get(k);
   if (!t) {
     const el = h('div', { class: 'tile' + (screen ? ' screen' : ''), tabIndex: 0, role: 'button',
@@ -3531,14 +3628,19 @@ function tile(k, uid, f) {
     const zoomOut = h('button', { class: 'ibtn zoom', type: 'button', title: 'Zoom out', hidden: true, onclick: () => setZoom(t, 1) });
     const fs = tool('fs', 'fullscreen', 'Full screen', () => fullscreen(t));
     const tools = h('div', { class: 'tile-tools' }, zoomOut, tool('turn', 'rotate', 'Rotate', () => turnTile(t)), fs);
-    el.append(video, av, label, stats, tools);
+    const watch = !mine && h('button', { class: 'btn tile-watch', type: 'button',
+      onclick: () => setWatching(uid, what, !isWatching(uid, what)) });
+    const waiting = !mine && h('span', { class: 'tile-waiting', role: 'status' }, 'Connecting…');
+    el.append(video, av, label, stats);
+    if (watch) el.append(watch, waiting);
+    el.append(tools);
     if (!screen && !mine) {
       // Volume and mute for this person.
       const more = h('button', { class: 'ibtn more', type: 'button', title: 'Volume and mute', 'aria-label': 'Volume and mute for ' + uname(uid),
         onclick: (e) => { e.stopPropagation(); openPop(uid, more); } }, icon('more', 16));
       tools.append(more);
     }
-    t = { k, el, video, av, label, quality, stats, tools, fs, zoomOut, key: '' };
+    t = { k, el, video, av, label, quality, stats, tools, fs, zoomOut, watch, waiting, key: '' };
     V.tiles.set(k, t);
     setZoom(t, 1); shape(t); tileTouch(t);
     video.addEventListener('resize', () => {
@@ -3547,8 +3649,7 @@ function tile(k, uid, f) {
       if (isFull(t) && was !== el.classList.contains('tall')) holdTurn(t);
     });
   }
-  const stream = screen ? (mine ? V.screenStream : hubStream(uid, 'screen'))
-    : f.video ? (mine ? V.camStream : hubStream(uid, 'cam')) : null;
+  const stream = mine ? (screen ? V.screenStream : V.camStream) : watching ? hubStream(uid, what) : null;
   if (t.video.srcObject !== (stream || null)) {
     if (t.quality) t.quality.hidden = true;
     t.video.srcObject = stream || null;
@@ -3557,15 +3658,28 @@ function tile(k, uid, f) {
   }
   t.video.hidden = !stream;
   t.el.classList.toggle('empty', !stream);
-  t.av.hidden = !!stream;
+  t.av.hidden = !!stream || watching;
+  if (t.watch) {
+    t.watch.hidden = !offered;
+    t.waiting.hidden = !watching || !!stream;
+  }
   const name = uname(uid);
   const u = S.users.get(uid);
   // Only rebuild the label and avatar when something in them changed.
-  const key = [name, u ? u.id : 0, f.muted, f.deaf, !!f.smuted, !mine && heardOf(uid).mute].join('|');
+  const key = [name, u ? u.id : 0, f.muted, f.deaf, !!f.smuted, !mine && heardOf(uid).mute, offered, watching].join('|');
   if (t.key !== key) {
     t.key = key;
+    t.el.classList.toggle('standby', offered && !watching);
+    if (offered) {
+      const action = watching ? 'Stop watching' : 'Start watching';
+      t.watch.title = action + ' ' + name + (screen ? '’s screen' : '’s camera');
+      t.watch.setAttribute('aria-label', t.watch.title);
+      t.watch.classList.toggle('primary', !watching);
+      t.watch.replaceChildren(icon(watching ? 'x' : 'play', 17), h('span', null, action));
+    }
     t.av.replaceChildren(avatar(u));
-    t.label.replaceChildren(h('span', null, screen ? name + '’s screen' : name), ...(screen ? [t.quality] : voiceMarks(f)));
+    t.label.replaceChildren(...(offered && !watching ? [icon(screen ? 'screen' : 'camera', 14)] : []),
+      h('span', null, screen ? name + '’s screen' : name), ...(screen ? [t.quality] : voiceMarks(f)));
     t.el.setAttribute('aria-label', (screen ? name + '’s screen' : name) + '. Click to enlarge.');
   }
   t.el.classList.toggle('mirror', mine && !screen && !camBack());
@@ -3625,10 +3739,10 @@ function renderStage() {
 // ---- call stats -----------------------------------------------------------------
 // With "Show call stats" on, each tile shows what really goes over the
 // network, once a second. Camera and screen are counted where they are
-// sent and shown (media-worker.js), voice by the browser's WebRTC stats.
+// sent and shown. Voice uses WebRTC stats or the host's voice connection.
 const ST = { timer: null, prev: new Map(), busy: false };
 function needsStats() {
-  return !!V.channel && (prefs.stats || (V.stage && S.voice.some((v) => v.channel === V.channel && v.screen)));
+  return !!V.channel && V.stage && (prefs.stats || !!V.screen || V.watching.screen.size > 0);
 }
 function statsLoop() {
   const on = needsStats();
@@ -3636,10 +3750,14 @@ function statsLoop() {
   if (!on && ST.timer) {
     clearInterval(ST.timer); ST.timer = null; ST.prev.clear();
   }
-  if (!prefs.stats || !on) for (const t of V.tiles.values()) t.stats.hidden = true;
+  for (const t of V.tiles.values()) {
+    if (!prefs.stats || !on) t.stats.hidden = true;
+    if (t.quality) t.quality.hidden = prefs.stats || !on || t.video.hidden || !t.quality.textContent;
+  }
 }
 // Per second, from a counter that only grows.
 function perSec(key, value, ts) {
+  if (!Number.isFinite(value) || !Number.isFinite(ts)) return null;
   const old = ST.prev.get(key);
   ST.prev.set(key, { value, ts });
   if (!old || ts <= old.ts || value < old.value) return null;
@@ -3648,16 +3766,16 @@ function perSec(key, value, ts) {
 // The voice connection with one person.
 async function peerStats(uid, p) {
   const r = await p.pc.getStats();
-  const out = { in: {}, out: {}, rtt: null, relay: p.relay || null, remote: {} };
+  const out = { in: {}, out: {}, rtt: null, relay: null, remote: {} };
   let pairId = null;
   r.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId; });
   r.forEach((s) => {
     if (s.type === 'inbound-rtp') {
-      out.in = { bps: perSec(uid + '|in|b', (s.bytesReceived || 0) * 8, s.timestamp),
-        lost: perSec(uid + '|in|l', s.packetsLost || 0, s.timestamp),
-        got: perSec(uid + '|in|r', s.packetsReceived || 0, s.timestamp), jitter: s.jitter };
+      out.in = { bps: perSec(uid + '|in|b', s.bytesReceived * 8, s.timestamp),
+        lost: perSec(uid + '|in|l', s.packetsLost, s.timestamp),
+        got: perSec(uid + '|in|r', s.packetsReceived, s.timestamp), jitter: s.jitter };
     } else if (s.type === 'outbound-rtp') {
-      out.out = { bps: perSec(uid + '|out|b', (s.bytesSent || 0) * 8, s.timestamp) };
+      out.out = { bps: perSec(uid + '|out|b', s.bytesSent * 8, s.timestamp) };
     } else if (s.type === 'remote-inbound-rtp') {
       out.remote = { loss: s.fractionLost, jitter: s.jitter };
     } else if (s.type === 'candidate-pair' && (s.id === pairId || (!pairId && s.nominated && s.state === 'succeeded'))) {
@@ -3685,10 +3803,22 @@ function statsLines(v) {
   }
   const a = v.voice;
   if (a) {
-    lines.push([span('voice ' + mbps(a.bps)), ' · ', span(a.rtt != null ? Math.round(a.rtt * 1000) + ' ms' : '– ms', grade(a.rtt != null ? a.rtt * 1000 : null, 100, 250))]);
-    lines.push([span('loss ' + (a.loss != null ? a.loss.toFixed(1) + '%' : '–'), grade(a.loss, 1, 5)), ' · ',
-      span('jitter ' + (a.jitter != null ? Math.round(a.jitter * 1000) + ' ms' : '–'), grade(a.jitter != null ? a.jitter * 1000 : null, 30, 60)),
-      ' · ', span(a.relay == null ? '…' : a.relay ? 'relay' : 'direct', a.relay ? 'warn' : 'ok')]);
+    const first = [span(a.bps == null ? 'voice pending' : 'voice ' + mbps(a.bps))];
+    if (a.rtt != null) first.push(' · ', span(secsText(a.rtt * 1000), grade(a.rtt * 1000, 100, 250)));
+    lines.push(first);
+    const details = [];
+    if (a.loss != null) details.push(span('loss ' + a.loss.toFixed(1) + '%', grade(a.loss, 1, 5)));
+    if (a.jitter != null) details.push(span('jitter ' + secsText(a.jitter * 1000), grade(a.jitter * 1000, 30, 60)));
+    if (a.relay != null) details.push(span(a.relay ? 'relay' : 'direct', a.relay ? 'warn' : 'ok'));
+    if (details.length) lines.push(details.flatMap((part, i) => i ? [' · ', part] : [part]));
+  }
+  const r = v.relayVoice;
+  if (r) {
+    const first = [span(r.mine ? 'relay out' : 'voice relay', 'warn'), ' · ', span(r.bps == null ? 'waiting for audio' : mbps(r.bps))];
+    lines.push(first);
+    if (r.rtt != null) lines.push([span('host RTT ' + secsText(r.rtt), grade(r.rtt, 100, 250))]);
+    if (r.gaps != null) lines.push([span('gaps ' + r.gaps, r.gaps ? 'warn' : 'ok'),
+      ...(r.jitter == null ? [] : [' · ', span('jitter ' + secsText(r.jitter), grade(r.jitter, 30, 60))])]);
   }
   return lines.map((parts) => h('div', null, ...parts));
 }
@@ -3700,37 +3830,47 @@ async function statsTick() {
     const all = new Map(), video = hub.stats || { sending: {}, showing: {} };
     if (prefs.stats) {
       await Promise.all([...V.peers].map(async ([uid, p]) => {
+        if (p.relay) return; // WebRTC was closed when voice switched to the host.
         try {
           const sample = await peerStats(uid, p);
-          if (V.peers.get(uid) === p) all.set(uid, sample);
+          if (V.peers.get(uid) === p && !p.relay) all.set(uid, sample);
         } catch { /* closed meanwhile */ }
       }));
       if (!needsStats()) return;
     }
     const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
     const some = (xs) => xs.filter((x) => x != null);
+    const relay = hub.voiceStats && Date.now() - hub.voiceStats.time < 3000 ? hub.voiceStats : null;
+    const hasRelay = [...V.peers.values()].some((p) => p.relay);
     for (const [k, t] of V.tiles) {
       const uid = Number(k.slice(1)), screen = k[0] === 's', mine = uid === S.me;
       const picture = t.video.hidden ? null
         : mine ? video.sending[screen ? 2 : 1] : video.showing[uid + (screen ? '|screen' : '|cam')];
       if (screen) {
         const text = pictureText(picture);
-        t.quality.hidden = !text;
-        if (text) t.quality.textContent = (mine ? 'Sending ' : '') + text;
+        t.quality.hidden = prefs.stats || !text;
+        t.quality.textContent = text && (mine ? 'Sending ' : '') + text;
       }
       if (!prefs.stats) continue;
       let voice = null;
       if (!screen && !mine) {
         const s = all.get(uid);
-        if (s) voice = { bps: s.in.bps, rtt: s.rtt, loss: s.in.lost != null && s.in.lost + s.in.got > 0 ? 100 * s.in.lost / (s.in.lost + s.in.got) : null, jitter: s.in.jitter, relay: s.relay };
+        if (s) voice = { bps: s.in.bps, rtt: s.rtt, loss: s.in.lost != null && s.in.got != null && s.in.lost + s.in.got > 0 ? 100 * s.in.lost / (s.in.lost + s.in.got) : null, jitter: s.in.jitter, relay: s.relay };
       } else if (!screen && all.size) {
-        // Your own tile: what you send, added up over everyone in the call.
+        // WebRTC sends a separate stream to each peer, including over TURN.
         const outs = [...all.values()];
-        voice = { bps: outs.reduce((a, s) => a + (s.out.bps || 0), 0), rtt: avg(some(outs.map((s) => s.rtt))),
+        const rates = some(outs.map((s) => s.out.bps));
+        voice = { bps: rates.length ? rates.reduce((a, b) => a + b, 0) : null, rtt: avg(some(outs.map((s) => s.rtt))),
           loss: avg(some(outs.map((s) => s.remote.loss)).map((x) => x * 100)), jitter: avg(some(outs.map((s) => s.remote.jitter))),
           relay: outs.some((s) => s.relay === true) ? true : outs.every((s) => s.relay === false) ? false : null };
       }
-      const lines = statsLines({ picture, voice });
+      // The host receives one copy. Its RTT says nothing about the other
+      // person's connection, so keep both paths separate in mixed calls.
+      let relayVoice = null;
+      if (!screen && (mine ? hasRelay : V.peers.get(uid)?.relay)) {
+        relayVoice = { mine, rtt: relay?.rtt, ...(mine ? { bps: relay?.sending } : relay?.receiving[uid]) };
+      }
+      const lines = statsLines({ picture, voice, relayVoice });
       t.stats.hidden = !lines.length;
       if (lines.length) t.stats.replaceChildren(...lines);
     }

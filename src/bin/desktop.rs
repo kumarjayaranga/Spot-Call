@@ -253,6 +253,14 @@ fn origin_of(url: &str) -> &str {
     &url[..end]
 }
 
+// A joined page can ask the desktop to show its own question. Ignore
+// requests from a page we left, and repeated requests after "No".
+fn can_ask_restart(uri: &str, current: &str, declined: Option<Instant>) -> bool {
+    !current.is_empty()
+        && origin_of(uri) == origin_of(current)
+        && !declined.is_some_and(|at| at.elapsed() < ASK_GAP)
+}
+
 /// The folder downloads are saved in: the user's Downloads folder, or the
 /// next best place when that cannot be used (a drive that is not there).
 fn downloads_dir() -> Option<PathBuf> {
@@ -548,6 +556,7 @@ struct Shell {
     /// "No" to notifications: that server's origin and when. It cannot ask
     /// again for a while, so a page cannot keep the question on screen.
     notify_declined: Option<(String, Instant)>,
+    restart_declined: Option<Instant>,
     /// Joined servers shown in this run: page origin -> what was typed to
     /// join (invite code or address). An update's restart returns there.
     joined: HashMap<String, String>,
@@ -1110,6 +1119,8 @@ impl Shell {
         let mut state = self.updater.json(own);
         // "Later" clicked on a joined server's page counts there only.
         if !own {
+            state["canAskRestart"] = json!(cfg!(windows) && self.updater.can_install()
+                && can_ask_restart(&current, &current, self.restart_declined));
             let latest = state["latest"].as_str().map(str::to_string);
             if self.page_later.get(origin_of(&current)).is_some_and(|v| *v == latest) {
                 state["later"] = json!(true);
@@ -1175,8 +1186,8 @@ impl Shell {
 
     /// Messages that start with "app:". Any page may send them: the update
     /// bar is part of every page. But the page of a joined server is not
-    /// trusted: it can only make an update ready, never restart Spot,
-    /// change what other pages show, or hammer the update server.
+    /// trusted: a restart needs separate native confirmation. It cannot
+    /// change what other pages show or hammer the update server.
     /// Returns true when the program should quit.
     fn app_command(&mut self, uri: &str, cmd: &str) -> bool {
         let own = self.is_own_page(uri);
@@ -1204,7 +1215,28 @@ impl Shell {
             }
             "update:install" => {
                 if self.updater.can_install() {
-                    // From a joined server's page this only downloads.
+                    // Even older joined pages send this command for both
+                    // Download and Restart. Never grant a future restart.
+                    if !own && cfg!(windows) {
+                        if let Some(update) = self.updater.ready() {
+                            let current = self.shared.lock().unwrap().current.clone();
+                            if self.prompting || self.win.is_none() || !can_ask_restart(uri, &current, self.restart_declined) {
+                                return false;
+                            }
+                            self.prompting = true;
+                            let yes = confirm(self.owner(), &format!(
+                                "Restart Spot to install version {}?\n\nThis will disconnect your call and briefly stop any server you host.",
+                                update.version
+                            ));
+                            self.prompting = false;
+                            if yes {
+                                return self.apply_update(&update, true);
+                            }
+                            self.restart_declined = Some(Instant::now());
+                            self.push_update();
+                            return false;
+                        }
+                    }
                     self.updater.install(own);
                 } else if self.updater.has_update() && !self.release_opened.is_some_and(|t| t.elapsed() < RELEASE_PAGE_GAP) {
                     // A copy that is not installed: the person gets the new
@@ -2100,6 +2132,7 @@ fn main() {
         host_after_join: false,
         host_quiet: false,
         notify_declined: None,
+        restart_declined: None,
         joined: HashMap::new(),
         page_later: HashMap::new(),
         page_check: None,
@@ -2274,8 +2307,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ask_clipboard_invite, invite_in, parse_addr, FirstStart, Target};
+    use super::{ask_clipboard_invite, can_ask_restart, invite_in, parse_addr, FirstStart, Instant, Target, ASK_GAP};
     use ma_core::internet::split_key;
+
+    #[test]
+    fn restart_questions_only_on_the_current_page_and_respect_no() {
+        let server = "http://127.0.0.1:22775";
+        assert!(can_ask_restart(server, &format!("{server}/chat"), None));
+        assert!(!can_ask_restart(server, "", None));
+        assert!(!can_ask_restart(server, "http://127.0.0.1:7777/", None));
+        assert!(!can_ask_restart(server, server, Some(Instant::now())));
+        assert!(can_ask_restart(server, server, Some(Instant::now() - ASK_GAP)));
+    }
 
     #[test]
     fn clipboard_invite_only_right_after_install() {

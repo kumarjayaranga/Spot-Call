@@ -129,7 +129,7 @@
         } else if (u.state === 'downloading') {
           pct = Math.max(0, Math.min(100, Number(u.progress) || 0));
           text = 'Downloading update… ' + pct + '%';
-        } else if (u.state === 'ready' && u.canSet) {
+        } else if (u.state === 'ready' && (u.canSet || u.canAskRestart)) {
           text = 'Update ready';
           buttons = [['Restart now', 'install', true], ['Later', 'later']];
         } else if (u.state === 'ready') {

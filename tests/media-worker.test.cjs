@@ -28,9 +28,10 @@ function worker() {
   }
   const self = { postMessage: (m) => env.posts.push(m) };
   const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, ACK, lag, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, setSmall() { small = true; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
-    self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval() {}, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
+    self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval(fn, ms) { if (ms === 1000) env.stats = fn; }, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
-    WebSocket: class { constructor() { env.socket = this; this.readyState = 1; } send(b) { env.sent.push(b); } },
+    WebSocket: class { constructor() { env.socket = this; this.readyState = 1; this.bufferedAmount = 0; } send(b) { env.sent.push(b); } },
+    AudioEncoder: class { constructor({ output }) { env.audio = output; } },
     // Like the real one: counts on from the first piece's time.
     AudioDecoder: class { constructor(cb) { this.cb = cb; this.n = 0; } configure() {} close() {}
       decode(c) { this.first ??= c.timestamp; this.cb.output({ timestamp: this.first + this.n++ * 20000, numberOfFrames: 960, numberOfChannels: 1, sampleRate: 48000, copyTo() {}, close() {} }); } },
@@ -42,6 +43,71 @@ function worker() {
 }
 const pic = (w = 1920, h = 1080) => ({ displayWidth: w, displayHeight: h, close() {} });
 const settle = () => new Promise((r) => setImmediate(r));
+
+function voiceWorker() {
+  const w = worker(), e = w.env;
+  w.message({ t: 'open', voice: true });
+  w.message({ t: 'to', users: [7, 8] });
+  e.t = 42;
+  e.socket.onmessage({ data: JSON.stringify({ t: 'clock', c: 0, s: 21 }) });
+  function hear(uid, num, at, arrival, share = 1) {
+    e.t = arrival;
+    const data = new ArrayBuffer(24 + 5 + 160), d = new DataView(data);
+    d.setUint8(0, 1); d.setUint8(1, 4); d.setUint32(4, uid, true);
+    d.setUint32(8, num, true); d.setFloat64(12, at, true);
+    d.setUint16(20, 5, true); d.setUint16(22, share, true);
+    e.socket.onmessage({ data });
+  }
+  function sample(at) {
+    e.t = at; e.stats();
+    const m = e.posts.at(-1);
+    assert.equal(m.t, 'voiceStats');
+    return m;
+  }
+  return { w, e, hear, sample };
+}
+
+test('relay measures per-speaker Opus, host RTT, gaps and arrival jitter without changing playback', () => {
+  const { e, hear, sample } = voiceWorker();
+  hear(7, 100, 0, 100);
+  hear(8, 0xffffffff, 0, 100);
+  hear(8, 0, 20, 120);
+  hear(7, 102, 40, 156);
+  const first = sample(1000);
+  assert.equal(e.posts.filter((m) => m.t === 'voice').length, 4);
+  assert.deepEqual({ ...first.receiving[7] }, { bps: 2560, gaps: 1, jitter: 1 });
+  assert.deepEqual({ ...first.receiving[8] }, { bps: 2560, gaps: 0, jitter: 0 });
+  assert.equal(first.rtt, 42);
+  assert.equal(first.sending, null);
+  hear(7, 0, 1020, 1120, 2);
+  const next = sample(3000);
+  assert.deepEqual({ ...next.receiving[7] }, { bps: 640, gaps: null, jitter: null });
+  assert.equal(next.receiving[8], undefined);
+});
+
+test('relay counts a single upload and excludes unsent audio and stale samples', () => {
+  const { w, e, hear, sample } = voiceWorker();
+  w.message({ t: 'sendsound', readable: { getReader: () => ({ read: () => new Promise(() => {}) }) } });
+  const chunk = { timestamp: 10000, byteLength: 125, copyTo() {} };
+  e.audio(chunk);
+  e.socket.bufferedAmount = 16384;
+  e.audio(chunk);
+  assert.equal(sample(1000).sending, 1000);
+  hear(8, 3, 1010, 1110);
+  w.message({ t: 'to', users: [] });
+  e.socket.bufferedAmount = 0;
+  e.audio(chunk);
+  const idle = sample(2000);
+  assert.equal(idle.sending, null);
+  assert.equal(idle.receiving[8], undefined);
+  w.message({ t: 'to', users: [7] });
+  hear(7, 4, 2010, 2110);
+  e.socket.onclose();
+  const closed = sample(3000);
+  assert.equal(closed.rtt, null);
+  assert.equal(closed.receiving[7], undefined);
+});
+
 // Runs a share: `when(t)` says whether a picture arrives in this millisecond.
 async function share(w, cast, ms, when) {
   for (let i = 0; i < ms; i++) {
@@ -87,6 +153,7 @@ test('a slow upload keeps every picture, until it is 10 seconds behind', async (
 
 test('late pictures are shown late, and all of them', async () => {
   const w = worker(), shown = [];
+  w.message({ t: 'view', on: true, watch: { cam: [], screen: [9] } });
   const frame = (num, at, key) => {
     const info = key ? new TextEncoder().encode(JSON.stringify({ codec: 'avc1.640034', w: 1280, h: 720, fps: 50, lanes: 1 })) : new Uint8Array(0);
     const b = new ArrayBuffer(24 + info.length + 4), d = new DataView(b);
@@ -109,6 +176,7 @@ test('late pictures are shown late, and all of them', async () => {
 
 test('sound keeps its place after pieces were left out', () => {
   const w = worker(), info = new TextEncoder().encode(JSON.stringify({ codec: 'opus', rate: 48000, ch: 1 }));
+  w.message({ t: 'view', on: true, watch: { cam: [], screen: [9] } });
   const piece = (num, at) => {
     const b = new ArrayBuffer(24 + info.length + 4), d = new DataView(b);
     d.setUint8(0, 1); d.setUint8(1, 3); d.setUint8(2, 1); d.setUint32(4, 9, true); d.setUint32(8, num, true);
@@ -125,6 +193,41 @@ test('sound keeps its place after pieces were left out', () => {
   }
   const last = w.env.posts.filter((p) => p.t === 'sound').pop();
   assert.ok(last.at > 199 * 20, 'planned ' + (last.at - 199 * 20) + ' ms after it was made');
+});
+
+test('watch choices filter frames before decode, survive reconnect and stop screen audio', () => {
+  const w = worker();
+  const view = (cam, screen, on = true) => w.message({ t: 'view', on, watch: { cam, screen } });
+  const send = (uid, kind) => {
+    const b = new ArrayBuffer(28), d = new DataView(b);
+    d.setUint8(0, 1); d.setUint8(1, kind); d.setUint32(4, uid, true);
+    w.onBinary(b);
+  };
+  const reconnect = () => {
+    w.connect();
+    w.env.socket.onopen();
+    const first = JSON.parse(w.env.sent.at(-1));
+    w.env.socket.onmessage({ data: '{"t":"opened"}' });
+    w.env.socket.onmessage({ data: '{"t":"clock","c":0,"s":0}' });
+    return first.watch;
+  };
+  assert.deepEqual(reconnect(), { cam: [], screen: [] });
+  send(9, 1); send(9, 2); send(9, 3);
+  assert.equal(w.shows.size, 0);
+  assert.equal(w.env.sent.filter((b) => b.byteLength === 9).length, 3);
+  view([8], [9]);
+  assert.deepEqual(JSON.parse(w.env.sent.at(-1)), { t: 'view', on: true, watch: { cam: [8], screen: [9] } });
+  assert.deepEqual(reconnect(), { cam: [8], screen: [9] });
+  send(9, 1); send(8, 1); send(8, 2); send(9, 2);
+  assert.deepEqual([...w.shows.keys()], ['8|cam', '9|screen']);
+  view([8], []);
+  send(9, 3); send(9, 2);
+  assert.deepEqual([...w.shows.keys()], ['8|cam']);
+  view([], [9], false);
+  send(9, 2);
+  assert.equal(w.shows.size, 0);
+  send(9, 3);
+  assert.deepEqual([...w.shows.keys()], ['9|screen']);
 });
 
 test('frames that come before the first clock answer are counted', () => {

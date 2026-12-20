@@ -40,6 +40,11 @@ installed without asking. That switch can be changed on Spot's start
 screen or while you are on your own server, not from a server you joined.
 Your server, accounts, messages and invite code stay the same.
 
+On a server you joined, choose **Download** first. Once the update is ready,
+choose **Restart to finish** and confirm in the Windows dialog. Restarting
+disconnects your call and briefly stops any server you host. If you see
+**Open start screen**, go there and choose **Restart now**.
+
 To update by hand instead: quit the running copy (tray icon, right-click,
 **Quit**), then open the new `Spot.exe` and click **Install**. If you
 used the program without installing it, Install moves its data into the
@@ -159,6 +164,11 @@ connection to the other members.
 
 Open **Settings → Voice** (the sliders button beside your name).
 
+- **Playback → Call volume** changes the voices and shared sound you
+  hear, from 0% to 300%. **Reset** returns to 100%. Your microphone
+  volume stays the same. On Android, press the phone's volume buttons
+  during the call. Call volume can be lower than media volume. Raise
+  Spot's playback slider gradually if speech is still quiet.
 - **Noise cancellation.** *Standard* uses the noise suppression built
   into the web view, which removes steady noise such as fans. *Strong*
   uses RNNoise instead, a small AI noise filter that also takes out
@@ -190,9 +200,16 @@ remembers who is muted until it is restarted.
 
 ## Video and screen share quality
 
-Everyone in the call gets exactly the resolution and frame rate you
-choose. What a slow connection does to it is your choice, under **Delay**
-in Settings → Video, or in the **Video quality** menu in the call:
+Choose **Start watching** on a camera or shared screen to watch it. On
+small tiles, tap the play icon. To stop, move the pointer over the video
+or tap it to reveal **Stop watching** (×). This also stops that screen's
+sound. You stay in voice and can keep watching other tiles. Opening chat
+pauses the picture but keeps the sound of the shares you chose. When a
+person ends a share, their next share waits for you to start watching again.
+
+The sender chooses the resolution, frame rate and how to handle a slow
+connection under **Delay** in Settings → Video or in the **Video quality**
+menu in the call.
 
 | Delay | On a slow connection |
 | --- | --- |
@@ -231,7 +248,16 @@ Spot never enlarges a picture: a 1080p screen is sent as 1080p with 4K
 chosen, and a camera that cannot reach the chosen setting sends its best.
 **Source quality** sends the full screen or window at its own frame rate.
 Turn on **Settings → Video → Show call stats** to see the size, frames per
-second, bandwidth and delay on every tile.
+second, bandwidth and delay at the top of a picture. With stats off, the
+screen share keeps a short quality summary next to the person's name.
+
+Voice over WebRTC shows packet loss, jitter and round-trip time when
+available. If voice switches to the host, **voice relay** shows the
+incoming audio rate and **host RTT** measures the round trip from your
+device to the host. **Gaps** counts missing audio frames in the last sample.
+These include frames skipped to keep playback live. **Jitter** measures how
+unevenly the audio arrives. **Relay out** on your tile counts the single
+upload to the host, even when several people listen.
 
 ### On the picture
 
