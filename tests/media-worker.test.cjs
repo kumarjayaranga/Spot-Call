@@ -9,7 +9,10 @@ const code = fs.readFileSync(require.resolve('../web/media-worker.js'), 'utf8');
 function worker() {
   const env = { t: 0, encoded: [], sent: [], posts: [] };
   class VideoFrame {
-    constructor(src, init) { this.displayWidth = src.displayWidth; this.displayHeight = src.displayHeight; this.timestamp = init.timestamp; }
+    constructor(src, init) { this.displayWidth = src.displayWidth; this.displayHeight = src.displayHeight; this.timestamp = init.timestamp ?? src.timestamp; this.rotation = ((src.rotation || 0) + (init.rotation || 0)) % 360;
+      if (init.rotation % 180) { this.displayWidth = src.displayHeight; this.displayHeight = src.displayWidth; } }
+    get rotation() { return this.r; }
+    set rotation(r) { this.r = r; }
     close() {}
   }
   class VideoEncoder {
@@ -17,13 +20,13 @@ function worker() {
     constructor(cb) { this.cb = cb; this.encodeQueueSize = 0; this.state = 'configured'; }
     configure(cfg) { this.cfg = cfg; }
     encode(f, o) {
-      env.encoded.push({ at: f.timestamp / 1000, w: this.cfg.width, h: this.cfg.height, key: o.keyFrame, opts: o });
+      env.encoded.push({ rot: f.rotation, fw: f.displayWidth, at: f.timestamp / 1000, w: this.cfg.width, h: this.cfg.height, key: o.keyFrame, opts: o });
       this.cb.output({ type: o.keyFrame ? 'key' : 'delta', timestamp: f.timestamp, byteLength: env.size || 10, copyTo() {} });
     }
     close() { this.state = 'closed'; }
   }
   const self = { postMessage: (m) => env.posts.push(m) };
-  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
+  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, setLate(ms) { late = ms; }, rtt(ms) { trips = [ms, ms]; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
     self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval() {}, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
     WebSocket: class { constructor() { env.socket = this; this.readyState = 1; } send(b) { env.sent.push(b); } },
@@ -133,4 +136,66 @@ test('frames that come before the first clock answer are counted', () => {
   s.onmessage({ data: '{"t":"clock","c":0,"s":0}' });
   s.onmessage({ data: b.slice(0) });
   assert.deepEqual(acks(), [1000, 2000]);
+});
+
+test('a phone\'s picture is sent as it lies, with how to turn it, and shown upright', async () => {
+  const w = worker(), cast = new w.Cast(1, 30), b = worker();
+  const lying = () => ({ ...pic(1080, 1920), rotation: 90 });
+  for (let i = 0; i < 300; i++) { w.env.t++; if (i % 30 === 0) cast.feed(lying()); cast.tick(w.env.t); await settle(); }
+  const a = w.env.encoded;
+  assert.ok(a.length > 5);
+  assert.ok(a.every((e) => e.w === 1920 && e.h === 1080 && e.rot === 0 && e.fw === 1920));
+  // Turning the phone starts again, with the new turn.
+  for (let i = 0; i < 100; i++) { w.env.t++; if (i % 30 === 0) cast.feed(pic()); cast.tick(w.env.t); await settle(); }
+  const infos = w.env.sent.filter((x) => x instanceof ArrayBuffer || x.byteLength).map((x) => { const d = new DataView(x), n = d.getUint16(20, true); return n ? JSON.parse(Buffer.from(x, 24, n).toString()).rot || 0 : null; }).filter((x) => x != null);
+  assert.equal(infos[0], 90); assert.equal(infos[infos.length - 1], 0);
+  const show = new b.Show(7, 1);
+  show.info = { rot: 90 };
+  show.show({ ...pic(), timestamp: 0, rotation: 0 });
+  assert.deepEqual([...show.size], [1080, 1920]);
+});
+
+test('no delay: on a slow upload pictures get less sharp, then fewer, and never wait', async () => {
+  const w = worker();
+  w.setLate(0); w.rtt(20);
+  w.env.size = 20000; // 30 a second are far more than the connection takes
+  const cast = new w.Cast(2, 30);
+  let sent = 0, total = 0, worst = 0;
+  const way = [];
+  for (let i = 0; i < 8000; i++) {
+    w.env.t++;
+    if (i % 16 === 0) cast.feed(pic());
+    if (i % 4 === 0) cast.tick(w.env.t);
+    if (i < 60) await settle();
+    for (; sent < w.env.sent.length; sent++) way.push([w.env.t, w.env.sent[sent].byteLength]);
+    // The connection carries one picture in 100 ms.
+    if (i % 100 === 0 && way.length) { total += way.shift()[1]; w.onAck(total); }
+    if (way.length) worst = Math.max(worst, w.env.t - way[0][0]);
+  }
+  const last = w.env.encoded[w.env.encoded.length - 1].opts.avc.quantizer;
+  assert.equal(last, 44);
+  assert.ok(worst < 900, 'waited ' + worst + ' ms');
+  assert.equal(w.env.posts.filter((p) => p.t === 'sendskipped').length, 0);
+  // Plenty of room again: back to sharp.
+  for (let i = 0; i < 20000; i++) {
+    w.env.t++;
+    if (i % 16 === 0) cast.feed(pic());
+    if (i % 4 === 0) cast.tick(w.env.t);
+    for (; sent < w.env.sent.length; sent++) way.push([0, w.env.sent[sent].byteLength]);
+    while (way.length) total += way.shift()[1];
+    w.onAck(total);
+  }
+  assert.equal(w.env.encoded[w.env.encoded.length - 1].opts.avc.quantizer, 23);
+});
+
+test('up to 30 seconds: nothing is left out before that', async () => {
+  const w = worker();
+  w.setLate(30000);
+  w.env.size = 200000;
+  const cast = new w.Cast(2, 30);
+  for (let i = 0; i < 28000; i++) { w.env.t++; if (i % 33 === 0) cast.feed(pic()); if (i % 4 === 0) cast.tick(w.env.t); if (i < 60) await settle(); }
+  assert.equal(w.env.posts.filter((p) => p.t === 'sendskipped').length, 0);
+  assert.ok(w.env.encoded.every((e) => e.opts.avc.quantizer === 23));
+  for (let i = 0; i < 8000; i++) { w.env.t++; if (i % 33 === 0) cast.feed(pic()); if (i % 4 === 0) cast.tick(w.env.t); }
+  assert.ok(w.env.posts.some((p) => p.t === 'sendskipped' && p.max === 30000));
 });

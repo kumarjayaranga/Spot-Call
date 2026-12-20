@@ -56,6 +56,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/password", post(password))
+        .route("/api/invite-password", post(invite_password))
         .route("/api/upload", post(upload).layer(DefaultBodyLimit::max(upload_limit)))
         .route("/api/name", post(rename))
         .route("/api/avatar", post(set_avatar).layer(DefaultBodyLimit::max(AVATAR_MAX)))
@@ -109,6 +110,7 @@ async fn info(State(app): S) -> Response {
         "version": VERSION,
         "name": *app.name.read().unwrap(),
         "setup": app.users.read().unwrap().is_empty(),
+        "locked": app.invite_lock.read().unwrap().is_some(),
         "https_port": https,
         "max_upload_mb": app.cfg.max_upload_mb,
     }))
@@ -168,6 +170,9 @@ fn new_session(app: &App, uid: u64) -> Option<String> {
 struct RegisterReq {
     name: String,
     password: String,
+    /// The invite password, when the server has one.
+    #[serde(default)]
+    invite: String,
 }
 
 async fn register(
@@ -177,6 +182,20 @@ async fn register(
 ) -> Response {
     if !app.allow_attempt(addr.ip()) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a minute and try again.");
+    }
+    // Checked first, so that without it nothing can be found out about the
+    // names here. Not for the owner, whose account is made on the host PC.
+    let lock = app.invite_lock.read().unwrap().clone();
+    if let Some((salt, expected)) = lock.clone() {
+        if !app.users.read().unwrap().is_empty() {
+            if req.invite.is_empty() {
+                return err(StatusCode::FORBIDDEN, "This server asks new people for an invite password. Get it from the person who sent you the link.");
+            }
+            let got = if req.invite.len() > 512 { String::new() } else { hash(req.invite, salt).await.unwrap_or_default() };
+            if !util::ct_eq(got.as_bytes(), expected.as_bytes()) {
+                return err(StatusCode::FORBIDDEN, "The invite password is wrong.");
+            }
+        }
     }
     let name = match clean_name(&req.name) {
         Ok(n) => n,
@@ -209,6 +228,10 @@ async fn register(
         // the host PC, not by whoever finds the address first.
         if first && !from_host_pc(addr.ip()) {
             return Err((StatusCode::FORBIDDEN, "The owner account has to be created on the host PC first."));
+        }
+        // Set or changed during the hashing above.
+        if !first && *app.invite_lock.read().unwrap() != lock {
+            return Err((StatusCode::FORBIDDEN, "The invite password has just changed. Try again."));
         }
         if taken {
             return Err((StatusCode::CONFLICT, "That name is already taken."));
@@ -434,6 +457,46 @@ async fn login(
         return err(StatusCode::UNAUTHORIZED, "Wrong name or password.");
     }
     Json(json!({ "token": token })).into_response()
+}
+
+#[derive(Deserialize)]
+struct InvitePasswordReq {
+    /// Empty: no password any more.
+    password: String,
+}
+
+/// The owner sets, changes or removes the password new people need.
+async fn invite_password(State(app): S, headers: HeaderMap, Json(req): Json<InvitePasswordReq>) -> Response {
+    let Some(user) = auth(&app, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in again.");
+    };
+    if user.role != Role::Owner {
+        return err(StatusCode::FORBIDDEN, "Only the owner can change the invite password.");
+    }
+    let lock = if req.password.is_empty() {
+        None
+    } else {
+        if let Err(e) = check_password(&req.password) {
+            return err(StatusCode::BAD_REQUEST, e);
+        }
+        let salt = util::rand_hex(16);
+        let Some(hash) = hash(req.password, salt.clone()).await else {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the password.");
+        };
+        Some((salt, hash))
+    };
+    let text = lock.as_ref().map(|(s, h)| format!("{s}:{h}")).unwrap_or_default();
+    let saved: crate::store::Res<()> = tokio::task::block_in_place(|| {
+        let _guard = app.reg_lock.lock().unwrap();
+        app.store.meta_set("invite_lock", &text)?;
+        *app.invite_lock.write().unwrap() = lock;
+        Ok(())
+    });
+    if saved.is_err() {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the password.");
+    }
+    app.send_all(&app.server_json());
+    Json(json!({ "ok": true })).into_response()
 }
 
 async fn logout(State(app): S, headers: HeaderMap) -> Response {

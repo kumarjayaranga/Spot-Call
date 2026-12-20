@@ -29,6 +29,10 @@
       <label>Password
         <input id="authPass" name="password" type="password" maxlength="128" autocomplete="current-password" required>
       </label>
+      <label id="authInviteRow" hidden>Invite password
+        <input id="authInvite" type="password" maxlength="128" autocomplete="off">
+        <small class="hint">From the person who sent you the link.</small>
+      </label>
       <p class="hint" id="authHint" hidden></p>
       <p class="error" id="authError" role="alert" hidden></p>
       <button class="btn primary wide" id="authGo">Sign in</button>

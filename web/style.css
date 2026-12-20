@@ -292,8 +292,16 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
 .tile:focus-visible { outline-offset: 2px; }
 .tile.big { flex: 1; aspect-ratio: auto; height: 100%; }
 .tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
-.tile.screen video, .tile.big video { object-fit: contain; }
-.tile.mirror video { transform: scaleX(-1); }
+.tile.screen video, .tile.big video, .tile.full video, .tile.tall video { object-fit: contain; }
+/* From right to left: your own camera is mirrored, then turned by hand, then zoomed and moved. */
+.tile video { transform: translate(var(--zx, 0), var(--zy, 0)) scale(var(--zoom, 1)) rotate(var(--turn, 0deg)) scaleX(var(--mirror, 1)); }
+.tile.mirror video { --mirror: -1; }
+/* Turned on its side, the picture gets the tile's height as its width. */
+.tile { container-type: size; }
+.tile.side video { inset: auto; left: calc(50% - 50cqh); top: calc(50% - 50cqw); width: 100cqh; height: 100cqw; }
+/* Two fingers zoom the large picture, not the page. */
+.tile.big:not(.empty), .tile.full { touch-action: none; }
+.tile.zoomed { cursor: grab; }
 .tile-av .av { --s: 72px; }
 .tile-label {
   position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px); display: flex; align-items: center; gap: 5px;
@@ -307,10 +315,30 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
 .tile-stats .ok { color: var(--ok); } .tile-stats .warn { color: var(--warn); } .tile-stats .bad { color: var(--danger); }
 .stage-tiles.strip .tile-stats { top: 4px; left: 4px; font-size: 10px; padding: 3px 6px; }
 
-.tile .fs, .tile .more { position: absolute; top: 8px; right: 8px; color: #fff; background: rgb(0 0 0 / .5); opacity: 0; }
-.tile:hover .fs, .tile:focus-within .fs, .tile:fullscreen .fs, .tile:hover .more, .tile:focus-within .more { opacity: 1; }
-.stage-tiles.strip .tile .more { top: 4px; right: 4px; width: 24px; height: 24px; }
-.tile:fullscreen { border-radius: 0; aspect-ratio: auto; background: #000; cursor: default; }
+/* Shown while the mouse moves over the tile, after a tap, or with the keyboard. */
+.tile-tools { position: absolute; z-index: 2; top: 8px; right: 8px; display: flex; gap: 4px; opacity: 0; pointer-events: none; transition: opacity .15s; }
+.tile.show .tile-tools, .tile:focus-visible .tile-tools, .tile-tools:has(:focus-visible) { opacity: 1; pointer-events: auto; }
+.tile-tools .ibtn { color: #fff; background: rgb(0 0 0 / .55); }
+.tile-tools .ibtn:hover { background: rgb(40 40 44 / .85); }
+.tile-tools .zoom { width: auto; padding: 0 9px; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile.empty .fs, .tile.empty .turn, .tile.full .more { display: none; }
+.stage-tiles.strip .tile-tools { top: 4px; right: 4px; }
+.stage-tiles.strip .tile-tools .ibtn { width: 24px; height: 24px; }
+.stage-tiles.strip .fs, .stage-tiles.strip .turn { display: none; }
+.tile.full { border-radius: 0; aspect-ratio: auto; background: #000; cursor: default; }
+.tile.full.zoomed { cursor: grab; }
+.tile.full:not(.show) { cursor: none; }
+.tile.full .tile-label { transition: opacity .15s; }
+.tile.full:not(.show) .tile-label { opacity: 0; }
+.tile.full .tile-tools { top: calc(12px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); }
+.tile.full .tile-tools .ibtn { height: 38px; min-width: 38px; }
+/* Without real full screen (iPhone) the tile fills the window instead. */
+body.has-full .call { position: fixed; inset: 0; z-index: 60; border-radius: 0; }
+.tile.full:not(:fullscreen) { position: fixed; inset: 0; width: auto; height: auto; z-index: 5; }
+@media (pointer: coarse) {
+  .tile-tools .ibtn { width: 40px; height: 40px; }
+  .stage-tiles.strip .tile-tools { display: none; }
+}
 .stage-hint { text-align: center; color: var(--muted); font-size: 13px; }
 .call-bar { flex: none; display: flex; justify-content: center; gap: 12px; }
 .cbtn {
@@ -350,6 +378,9 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
 .dialog .end { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; flex-wrap: wrap; }
 .dialog h4 { margin: 8px 0 0; font-size: 13px; font-weight: 600; color: var(--text); }
 .dialog p { color: var(--muted); font-size: 13.5px; }
+.dialog p.error { color: var(--danger); }
+.dialog .row > .btn { flex: none; white-space: nowrap; }
+.lock-box { display: grid; gap: 8px; }
 .dialog .copy { font-family: "Cascadia Code", Consolas, monospace; font-size: 13px; }
 .toggle { display: flex; align-items: center; gap: 12px; font-size: 13.5px; font-weight: 500; color: var(--text); cursor: pointer; }
 .toggle input, input.switch { appearance: none; -webkit-appearance: none; width: 40px; height: 24px; padding: 0; flex: none; border-radius: 999px; background: rgb(255 255 255 / .16); box-shadow: none; position: relative; transition: background .15s; cursor: pointer; }
@@ -458,12 +489,13 @@ input.vol::-moz-range-progress { height: 4px; border-radius: 4px; background: va
 input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: #fff; }
 
 /* ---- small windows ------------------------------------------------------ */
-@media (max-width: 880px) {
+@media (max-width: 880px), (max-height: 500px) and (pointer: coarse) {
   .app, .app.no-members { grid-template-columns: 230px minmax(0, 1fr); }
   .app > .members { position: fixed; top: var(--titlebar); right: 0; bottom: 0; width: 230px; z-index: 10; display: none; box-shadow: -18px 0 40px -18px rgb(0 0 0 / .7); }
   .app.show-members .members { display: flex; }
 }
-@media (max-width: 700px) {
+/* The second part is a phone held sideways. */
+@media (max-width: 700px), (max-height: 500px) and (pointer: coarse) {
   .app, .app.no-members { grid-template-columns: minmax(0, 1fr); }
   .only-narrow { display: inline-grid; }
   .app > .side { position: fixed; top: var(--titlebar); left: 0; bottom: 0; width: min(280px, 86vw); z-index: 11; transform: translateX(-105%); transition: transform .2s; box-shadow: 18px 0 40px -18px rgb(0 0 0 / .7); }
@@ -474,6 +506,7 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
   .stage-tiles.strip { height: 84px; }
   .stage-tiles.strip .tile { width: 148px; }
   .call-bar { gap: 10px; }
+  .chat-head .btn { white-space: nowrap; padding-inline: 9px; }
   .cbtn { width: 42px; height: 42px; }
   .actions { display: flex; opacity: 0; }
   .msg:hover .actions { opacity: 1; }
@@ -487,6 +520,17 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
   .set-row { flex-wrap: wrap; gap: 10px; }
   .set-text { flex-basis: 180px; }
   .set-row select { max-width: 100%; }
+}
+
+/* A phone held sideways: the picture gets the height, the buttons go to the side. */
+@media (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
+  .chat-head { height: 40px; }
+  .call .chat-head { padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
+  .call-body { flex-direction: row; gap: 8px; padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
+  .call-bar { flex-direction: column; gap: 6px; }
+  .cbtn { width: 38px; height: 38px; }
+  .stage-tiles.strip { flex-direction: column; width: 112px; height: auto; overflow: hidden auto; }
+  .stage-tiles.strip .tile { width: 100%; height: 63px; }
 }
 
 /* ---- private, temporary and disappearing channels ---- */

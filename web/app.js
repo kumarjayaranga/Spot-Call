@@ -60,6 +60,9 @@ const ICONS = {
   screen: 'M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 21h8M12 17v4M12 14V8M9 11l3-3 3 3',
   screenOff: 'M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 21h8M12 17v4M9.5 8l5 5M14.5 8l-5 5',
   fullscreen: 'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3',
+  shrink: 'M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3',
+  rotate: 'M21 3v6h-6M20.5 13.5A8.5 8.5 0 1 1 18.4 6L21 9',
+  flip: 'M20 7h-3l-2-3H9L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2zM8.6 12.6a3.5 3.5 0 0 1 6.2-1.3M15.4 13.9a3.5 3.5 0 0 1-6.2 1.3M15.2 9.2v2.3h-2.3M8.8 17.3V15h2.3',
   more: 'M5 11a1 1 0 1 0 0 2 1 1 0 0 0 0-2zM12 11a1 1 0 1 0 0 2 1 1 0 0 0 0-2zM19 11a1 1 0 1 0 0 2 1 1 0 0 0 0-2z',
   ban: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM4.9 4.9l14.2 14.2',
   volumeX: 'M11 5 6 9H2v6h4l5 4V5zM22 9l-6 6M16 9l6 6',
@@ -97,7 +100,7 @@ const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
   voiceQ: 'standard', nc: 'strong', enhance: true, ec: true, agc: true,
   cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
-  screenRes: '1080', screenFps: 30, screenAudio: true, onlyVideo: false, hideIp: false,
+  screenRes: '1080', screenFps: 30, screenAudio: true, onlyVideo: false, hideIp: false, late: 10,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
 (() => {
@@ -119,7 +122,7 @@ const prefs = Object.assign({
 const VOICE_Q = { low: ['Low (24 kbps)', 24000], standard: ['Standard (64 kbps)', 64000], high: ['High (128 kbps)', 128000], best: ['Best (256 kbps)', 256000] };
 const NC_MODES = [['off', 'Off'], ['standard', 'Standard'], ['strong', 'Strong (AI, RNNoise)']];
 // Size and frame rate are kept on any connection; there is no bit rate to
-// choose, because every picture gets as many bits as it needs.
+// choose, because every picture gets as many bits as it needs (see LATE).
 const CAM_RES = {
   360: { label: '360p', w: 640, h: 360 },
   480: { label: '480p', w: 854, h: 480 },
@@ -136,6 +139,17 @@ const SCREEN_RES = {
   source: { label: 'Source quality' },
 };
 const CAM_FPS = [15, 30, 60];
+// What happens to your camera and screen when a connection is too slow for
+// them: they arrive later, at most this many seconds, or (0) stay live and
+// get less sharp.
+const LATE = [[0, 'No delay'], [10, 'Up to 10 seconds'], [30, 'Up to 30 seconds']];
+const lateMs = () => (LATE.some(([v]) => v === Number(prefs.late)) ? Number(prefs.late) : 10) * 1000;
+const lateNote = () => (lateMs()
+  ? 'On a slow connection your picture arrives up to ' + lateMs() / 1000 + ' seconds late, and every picture stays sharp.'
+  : 'Your picture stays live. On a slow connection it gets less sharp, or moves less smoothly, for everyone watching.');
+function applyLate() { if (hub.w) hub.w.postMessage({ t: 'late', ms: lateMs() }); }
+// A phone or tablet: no mouse.
+const touchy = () => matchMedia('(pointer: coarse)').matches;
 const SCREEN_FPS = [15, 30, 60, 120];
 // An ideal, never a minimum or maximum. The picker runs before we can query
 // the selected monitor. Some browsers echo the ideal as the track setting.
@@ -171,7 +185,7 @@ function screenNeedsRestart() {
   return fps > cap.fps || bigger;
 }
 const SHARE_AGAIN = 'Stop sharing and share again to lift the original capture limits.';
-const SOURCE_NOTE = 'Everyone gets exactly this size and frame rate. On a slow connection the picture arrives later; it does not get worse.';
+const SOURCE_NOTE = 'Everyone gets exactly this size and frame rate, as long as your device can make it.';
 function paintScreenQuality(fpsRow, now, again) {
   const select = fpsRow.querySelector('select');
   const source = prefs.screenRes === 'source';
@@ -225,6 +239,8 @@ const V = {
   camWant: false,      // the user wants the camera on (also while it is still opening)
   camGen: 0,           // bumped on every camera start/stop, so a late camera answer can tell it is stale
   camAgain: false,     // a camera start was asked for while one was opening; run it after
+  facing: '', flip: false, // phones: which side's camera was asked for
+  full: null, turns: new Map(), // the tile filling the window without real full screen; how tiles were turned by hand
   onDevices: null,     // refills the device lists while Settings is open
   gen: 0,              // bumped on every teardown, so a late camera/screen answer can tell the call is gone
   stage: false,        // the call view is showing instead of the chat
@@ -394,11 +410,13 @@ function rtcConfig() {
 }
 
 // ---- sign in ----------------------------------------------------------------
-let authMode = 'login';
+let authMode = 'login', authLocked = false;
 function setAuthMode(mode) {
   authMode = mode;
   $('#tabLogin').classList.toggle('on', mode === 'login');
   $('#tabRegister').classList.toggle('on', mode === 'register');
+  $('#authInviteRow').hidden = !(authLocked && mode === 'register');
+  $('#authInvite').required = authLocked && mode === 'register';
   $('#authPass').autocomplete = mode === 'register' ? 'new-password' : 'current-password';
   $('#authGo').textContent = mode === 'register' ? 'Create account' : 'Sign in';
   $('#authError').hidden = true;
@@ -416,6 +434,7 @@ async function showAuth() {
     $('#authServer').textContent = info.name === 'Spot' ? '' : info.name;
     $('#authServer').hidden = info.name === 'Spot';
     setup = info.setup;
+    authLocked = !!info.locked;
   } catch { /* the form still works; errors show on submit */ }
   const hint = $('#authHint');
   hint.hidden = !setup;
@@ -430,9 +449,15 @@ async function submitAuth(e) {
   err.hidden = true; btn.disabled = true;
   try {
     const body = { name: $('#authName').value, password: $('#authPass').value };
+    if (authMode === 'register') {
+      // It may have been set after this page was opened.
+      authLocked = !!(await api('/api/info')).locked;
+      if (authLocked && $('#authInviteRow').hidden) { setAuthMode('register'); $('#authInvite').focus(); throw new Error('This server now asks for an invite password.'); }
+      if (authLocked) body.invite = $('#authInvite').value;
+    }
     const r = await api(authMode === 'register' ? '/api/register' : '/api/login', body);
     S.token = r.token; LS.set('token', r.token);
-    $('#authPass').value = '';
+    $('#authPass').value = $('#authInvite').value = '';
     if (location.hash) history.replaceState(null, '', location.pathname);
     connect();
   } catch (ex) {
@@ -603,7 +628,7 @@ const ON = {
     const cache = S.msgs.get(S.cur);
     if (!cache || !cache.loaded) loadHistory(S.cur, false);
   },
-  server(m) { S.server.name = m.name; renderServer(); },
+  server(m) { S.server.name = m.name; S.server.locked = m.locked; renderServer(); },
 
   voice(m) {
     const before = new Set(S.voice.filter((v) => v.channel === V.channel).map((v) => v.user));
@@ -804,6 +829,8 @@ function renderCallControls() {
   setBtn(CTRL.screen, V.screen ? 'screenOff' : 'screen', scr, { active: !!V.screen });
   setBtn(CTRL.dockCam, camOn ? 'camera' : 'cameraOff', cam, { act: camOn });
   setBtn(CTRL.dockScreen, V.screen ? 'screenOff' : 'screen', scr, { act: !!V.screen });
+  CTRL.flip.hidden = !(camOn && touchy());
+  CTRL.flip.disabled = !V.cam || !!V.camBusy;
   CTRL.mic.setAttribute('aria-pressed', String(muted));
   for (const [b, on] of [[CTRL.cam, camOn], [CTRL.dockCam, camOn], [CTRL.screen, V.screen], [CTRL.dockScreen, V.screen]]) b.setAttribute('aria-pressed', String(!!on));
 }
@@ -1403,6 +1430,8 @@ function serverDialog() {
       copyRow(S.invite ? invitePage(S.invite) : lanLink(), 'Invite link', true),
       h('p', null, S.invite ? 'Send this link to a friend. It works on any network, with or without Spot installed.'
         : 'Send this link to someone on the same Wi-Fi. Joining over the internet is off.'));
+    if (isOwner) body.append(inviteLock(S.server.locked));
+    else if (S.server.locked) body.append(h('p', null, 'New people also need the invite password. Ask the owner for it.'));
     const more = h('details', { class: 'more' }, h('summary', null, 'Advanced'));
     if (S.invite) {
       more.append(h('p', null, 'Invite code, to paste into Join in Spot:'), copyRow(S.invite, 'Invite code'),
@@ -1422,6 +1451,33 @@ function serverDialog() {
     body.append(h('p', null, 'Spot ' + (S.server.version || '') + ' · open source, hosted on the owner’s own PC.'));
     if (desktop) body.append(h('div', { class: 'end' }, h('button', { class: 'btn', type: 'button', onclick: () => ipc('home') }, icon('home', 16), 'Switch server')));
   }, { wide: true });
+}
+
+// The password for the invite link. Only a fingerprint of it is stored, so
+// it can be changed or taken away here, but not shown again.
+function inviteLock(locked) {
+  const box = h('div', { class: 'lock-box' });
+  const paint = (on, edit) => {
+    const err = h('p', { class: 'error', role: 'alert', hidden: true });
+    const go = async (password, done) => {
+      try { await api('/api/invite-password', { password }); } catch (ex) { err.textContent = ex.message; err.hidden = false; return; }
+      toast(done);
+      paint(password !== '', false);
+    };
+    if (on && !edit) {
+      box.replaceChildren(h('p', null, 'The link has a password. New people need it to create an account, so send it to them too.'),
+        h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => { paint(true, true); box.querySelector('input').focus(); } }, 'Change password'),
+          h('button', { class: 'btn small', type: 'button', onclick: () => go('', 'Invite password removed.') }, 'Remove password')), err);
+      return;
+    }
+    const pass = h('input', { type: 'text', maxLength: 128, autocomplete: 'off', spellcheck: false, placeholder: 'At least 8 characters' });
+    const save = () => (pass.value ? go(pass.value, 'Invite password saved.') : pass.focus());
+    pass.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    box.replaceChildren(h('label', null, on ? 'New password for the link' : 'Password for the link (optional)', h('div', { class: 'row' }, pass,
+      h('button', { class: 'btn small', type: 'button', onclick: save }, on ? 'Save' : 'Set password'))), err);
+  };
+  paint(!!locked, false);
+  return box;
 }
 
 function channelDialog(c, kind) {
@@ -1619,7 +1675,7 @@ function settingsDialog(section) {
 
   // ---- device lists (Voice and Video) ----
   const micSel = h('select', { onchange: () => { prefs.mic = micSel.value; applyPrefs(); micChanged(true); } }, h('option', { value: '' }, 'System default'));
-  const camSel = h('select', { onchange: () => { prefs.cam = camSel.value; applyPrefs(); if (V.camWant) camStart(); } }, h('option', { value: '' }, 'System default'));
+  const camSel = h('select', { onchange: () => { prefs.cam = camSel.value; V.facing = ''; applyPrefs(); if (V.camWant) camStart(); } }, h('option', { value: '' }, 'System default'));
   const camNote = h('p', { class: 'set-note', hidden: true }, 'Turn the camera on once to choose a camera.');
   // Browsers only name cameras (and microphones) once their use was allowed, so
   // the lists are filled again when that happens or a device is plugged in.
@@ -1794,6 +1850,11 @@ function settingsDialog(section) {
   }
 
   // ---- Video ----
+  const delayCard = () => {
+    const n = note(lateNote());
+    return card('Slow connection',
+      pickRow('Delay', 'How late your camera and screen share may arrive. No delay suits talking and games, a longer delay suits showing something in full quality.', 'late', LATE, () => { applyLate(); n.textContent = lateNote(); }, true), n);
+  };
   function video(pane) {
     pane.append(
       card('Camera',
@@ -1801,7 +1862,8 @@ function settingsDialog(section) {
       card('Quality',
         pickRow('Resolution', 'How sharp your picture is.', 'camRes', Object.entries(CAM_RES).map(([k, v]) => [k, v.label]), applyCamQuality),
         pickRow('Frame rate', 'How smooth your picture moves.', 'camFps', CAM_FPS.map((f) => [f, f + ' FPS']), applyCamQuality, true),
-        note('Everyone gets exactly this size and frame rate. On a slow connection the picture arrives later; it does not get worse. You send it once, and the host passes it on to each person, so the host needs the fastest upload. A camera that cannot reach the chosen setting sends its best.')),
+        note('Everyone gets exactly this size and frame rate. You send it once, and the host passes it on to each person, so the host needs the fastest upload. A camera that cannot reach the chosen setting sends its best.')),
+      delayCard(),
       card('Call stats',
         switchRow('Show call stats', 'Shows on each tile in a call: picture size, frames per second, data rate and delay, and for voice its lag, packet loss, jitter and whether it goes direct or through a relay.', 'stats', statsLoop)));
   }
@@ -1821,7 +1883,8 @@ function settingsDialog(section) {
         pickRow('Resolution', 'Choose Source quality to capture the full screen or window at its own frame rate.', 'screenRes', Object.entries(SCREEN_RES).map(([k, v]) => [k, v.label]), changed),
         fpsRow,
         now, again,
-        note('Everyone gets exactly this size and frame rate. On a slow connection the picture arrives later; it does not get worse. You send it once, and the host passes it on to each viewer, so the host needs the fastest upload.')),
+        note('Everyone gets exactly this size and frame rate. You send it once, and the host passes it on to each viewer, so the host needs the fastest upload.')),
+      delayCard(),
       card('Sound',
         switchRow('Share computer sound', 'Lets the others hear what your PC plays. Used the next time you start sharing.', 'screenAudio')));
   }
@@ -2472,7 +2535,7 @@ function voiceTeardown() {
   V.cam = V.camStream = V.screen = V.screenAudio = V.screenStream = V.screenCap = null;
   V.camBusy = V.screenBusy = V.camWant = V.camAgain = false;
   for (const k of [...V.tiles.keys()]) dropTile(k);
-  V.focus = null;
+  V.focus = null; V.turns.clear(); V.facing = ''; V.flip = false;
   clearInterval(V.timer);
   for (const uid of [...V.meters.keys()]) dropMeter(uid);
   if (V.ctx) { const ctx = V.ctx; V.ctx = V.bus = null; ctx.onstatechange = null; ctx.close().catch(() => {}); }
@@ -2560,6 +2623,7 @@ function hubOpen() {
   const w = hub.w = new Worker('media-worker.js');
   w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); };
   w.postMessage({ t: 'open', key: S.media, direct: !!window.MediaStreamTrackGenerator, url: hubUrl() });
+  applyLate();
   hubSend(1, V.cam); hubSend(2, V.screen); hubSendSound(V.screenAudio);
   hubView();
 }
@@ -2587,7 +2651,7 @@ function hubSend(kind, track) {
   if (hub['stop' + kind]) { hub['stop' + kind](); hub['stop' + kind] = null; }
   if (!track) return hub.w.postMessage({ t: 'unsend', kind });
   const w = hub.w;
-  if (window.MediaStreamTrackProcessor) {
+  if (window.MediaStreamTrackProcessor && !(kind === 1 && hub.flat)) {
     const { readable } = new MediaStreamTrackProcessor({ track, maxBufferSize: 3 });
     return w.postMessage({ t: 'send', kind, fps: hubFps(kind), readable }, [readable]);
   }
@@ -2595,14 +2659,37 @@ function hubSend(kind, track) {
   w.postMessage({ t: 'send', kind, fps: hubFps(kind) });
   const el = h('video', { muted: true, playsInline: true });
   el.muted = true; el.srcObject = new MediaStream([track]);
-  let on = true;
+  let on = true, copy = null, pen = null;
   const next = () => {
     if (!on || hub.w !== w) return;
-    if (el.videoWidth) { const frame = new VideoFrame(el, { timestamp: Math.round(performance.now() * 1000) }); w.postMessage({ t: 'frame', kind, frame }, [frame]); }
+    if (el.videoWidth) {
+      const timestamp = Math.round(performance.now() * 1000);
+      let frame = new VideoFrame(el, { timestamp });
+      // A phone's picture can come as the sensor sees it, lying on its side,
+      // with nothing that says so. The player shows it upright: copy that.
+      if ((frame.displayWidth > frame.displayHeight) !== (el.videoWidth > el.videoHeight)) {
+        frame.close();
+        if (!copy) { copy = document.createElement('canvas'); pen = copy.getContext('2d', { alpha: false }); }
+        if (copy.width !== el.videoWidth || copy.height !== el.videoHeight) { copy.width = el.videoWidth; copy.height = el.videoHeight; }
+        pen.drawImage(el, 0, 0);
+        frame = new VideoFrame(copy, { timestamp });
+      }
+      w.postMessage({ t: 'frame', kind, frame }, [frame]);
+    }
     el.requestVideoFrameCallback(next);
   };
   el.play().then(() => el.requestVideoFrameCallback(next)).catch(() => {});
   hub['stop' + kind] = () => { on = false; el.srcObject = null; };
+}
+// What is sent must lie the same way as your own picture on this page. If
+// not, this browser does not say how to turn it: copy it from a player.
+function checkTurn(sent) {
+  const t = V.tiles.get('u' + S.me), v = t && t.video;
+  if (hub.flat || !V.cam || !sent || !sent.w || !v || v.hidden || !v.videoWidth || sent.w === sent.h || v.videoWidth === v.videoHeight
+    || (sent.w > sent.h) === (v.videoWidth > v.videoHeight)) { hub.off = 0; return; }
+  if (++hub.off < 3) return; // the phone may just be turning
+  hub.flat = true;
+  hubSend(1, V.cam);
 }
 function hubSendSound(track) {
   if (!hub.w) return;
@@ -2627,25 +2714,31 @@ function hubMessage(m) {
   } else if (m.t === 'pic') {
     const s = hub.shows.get(k), f = m.frame;
     if (s && s.c) {
-      if (s.c.width !== f.displayWidth || s.c.height !== f.displayHeight) { s.c.width = f.displayWidth; s.c.height = f.displayHeight; }
-      s.draw.drawImage(f, 0, 0);
+      const fw = f.displayWidth, fh = f.displayHeight, side = m.turn % 180 !== 0, cw = side ? fh : fw, ch = side ? fw : fh;
+      if (s.c.width !== cw || s.c.height !== ch) { s.c.width = cw; s.c.height = ch; }
+      if (m.turn) {
+        s.draw.setTransform(1, 0, 0, 1, cw / 2, ch / 2);
+        s.draw.rotate(m.turn * Math.PI / 180);
+        s.draw.drawImage(f, -fw / 2, -fh / 2);
+        s.draw.setTransform(1, 0, 0, 1, 0, 0);
+      } else s.draw.drawImage(f, 0, 0);
     }
     f.close();
   } else if (m.t === 'sound') hubSound(m);
-  else if (m.t === 'stats') { hub.stats = m; hubTidy(); if (needsStats()) statsTick(); }
+  else if (m.t === 'stats') { hub.stats = m; checkTurn(m.sending[1]); hubTidy(); if (needsStats()) statsTick(); }
   else if (m.t === 'skipped') {
-    hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was 10 seconds behind and jumped forward to live.', true);
+    hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
   } else if (m.t === 'viewerslow') {
-    hubNote('slow' + m.user, uname(m.user) + '’s connection is too slow for the quality you send. Their picture jumps forward every time it is 10 seconds behind. A lower setting would fit.', true);
+    hubNote('slow' + m.user, uname(m.user) + '’s connection is too slow for the quality you send. Their picture jumps forward every time it is ' + m.max / 1000 + ' seconds behind. A lower quality, or No delay, would fit.', true);
   } else if (m.t === 'sendskipped') {
-    hubNote('send', 'Your upload is too slow for the quality you chose. The others are 10 seconds behind, so it jumped forward to live. A lower setting would fit.', true);
+    hubNote('send', 'Your upload is too slow for the quality you chose. The others were ' + m.max / 1000 + ' seconds behind, so it jumped forward to live. A lower quality, or No delay, would fit.', true);
   } else if (m.t === 'tooslow') {
     hubNote('cpu' + m.kind, 'This PC cannot encode your ' + (m.kind === 1 ? 'camera' : 'screen') + ' at the size and frame rate you chose, so some pictures are left out. A lower setting would fit.', true);
   } else if (m.t === 'noencoder') {
     hub['dead' + m.kind] = true; // started again by a change of quality
     hubNote('enc' + m.kind, 'This PC cannot encode video of that size. Choose a lower resolution.', true);
   } else if (m.t === 'slowdecode') {
-    hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture as fast as it comes. It was 10 seconds behind and jumped forward to live.', true);
+    hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture as fast as it comes. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
   } else if (m.t === 'decerror' && m.soft) {
     hubNote('dec' + m.uid, 'This PC cannot show ' + uname(m.uid) + '’s picture. A lower resolution may work.', true);
   }
@@ -2840,6 +2933,8 @@ const CAM_ERR = 'Camera not available. Allow camera access, or check that no oth
 function camConstraints(withDevice) {
   const q = camQ();
   const c = { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps } };
+  // Flipped on a phone: the other side's camera, whichever it has.
+  if (V.facing) { c.facingMode = { ideal: V.facing }; return c; }
   // exact: with "ideal", a camera that misses the size could lose to another one.
   if (withDevice && prefs.cam) c.deviceId = { exact: prefs.cam };
   return c;
@@ -2868,11 +2963,22 @@ async function camStart() {
   const gen = V.gen, cgen = ++V.camGen;
   const open = (withDevice) => navigator.mediaDevices.getUserMedia({ video: camConstraints(withDevice) }).then((s) => s.getVideoTracks()[0] || null);
   let track = null, failed = false;
+  // Phones open one camera at a time, so a flip closes the old one first.
+  // The others keep seeing the last picture meanwhile.
+  const swap = V.flip;
+  let back = false;
+  V.flip = false;
+  if (swap && V.cam) V.cam.stop();
   try { track = await open(true); } catch (ex) {
     // The saved camera is gone (unplugged): fall back to the default one.
     if (prefs.cam && ex && (ex.name === 'OverconstrainedError' || ex.name === 'NotFoundError')) {
       try { track = await open(false); } catch { failed = true; }
     } else failed = true;
+  }
+  if (swap && !track && gen === V.gen && V.camWant) {
+    V.facing = V.facing === 'user' ? 'environment' : 'user';
+    toast('Could not switch the camera.', true);
+    try { track = await open(true); failed = false; back = true; } catch { failed = true; }
   }
   if (gen !== V.gen) { if (track) track.stop(); return; } // left the call meanwhile
   V.camBusy = false;
@@ -2885,7 +2991,7 @@ async function camStart() {
     return;
   }
   if (!track) {
-    if (failed && V.cam) {
+    if (swap && V.cam) { toast(CAM_ERR, true); camStop(); } else if (failed && V.cam) {
       // A switch to another camera failed: the old one stays on, so show that one in Settings.
       toast(CAM_ERR + ' Your previous camera stays on.', true);
       prefs.cam = (V.cam.getSettings && V.cam.getSettings().deviceId) || '';
@@ -2900,6 +3006,8 @@ async function camStart() {
     return;
   }
   const old = V.cam;
+  // The same camera again: there is no other one.
+  if (swap && !back && old && camId(old) && camId(old) === camId(track)) toast('This device has no other camera.');
   V.cam = track; V.camStream = new MediaStream([track]);
   track.onended = () => { if (V.cam === track) camStop(); }; // unplugged
   hubSend(1, track);
@@ -2918,6 +3026,16 @@ function camStop() {
   applyVoiceState();
 }
 // camWant, not V.cam: a click while the camera is still opening cancels it.
+const camId = (t) => (t.getSettings && t.getSettings().deviceId) || '';
+// Which way the camera looks: away from you only on phones and tablets.
+const camBack = () => ((V.cam && V.cam.getSettings && V.cam.getSettings().facingMode) || V.facing) === 'environment';
+// Front to back camera, and back again.
+function camFlip() {
+  if (!V.cam || V.camBusy) return;
+  V.facing = camBack() ? 'user' : 'environment';
+  V.flip = true;
+  camStart();
+}
 function camToggle() { if (!hubWorks()) return toast(HUB_OLD, true); if (V.camWant) camStop(); else camStart(); }
 
 // Must run straight from a click: browsers only open the picker for a user gesture.
@@ -3024,6 +3142,7 @@ function toggleQuality(btn) {
   };
   const again = h('p', { class: 'q-note warn', role: 'status', hidden: true }, SHARE_AGAIN);
   const now = h('p', { class: 'q-note', hidden: true });
+  const wait = h('p', { class: 'q-note' }, lateNote());
   const paint = () => paintScreenQuality(fpsRow, now, again);
   const screenChanged = () => { applyScreenQuality(); paint(); };
   const fpsRow = pick('Frame rate', 'screenFps', SCREEN_FPS.map((f) => [f, f + ' FPS']), screenChanged, true);
@@ -3035,6 +3154,8 @@ function toggleQuality(btn) {
     pick('Resolution', 'screenRes', Object.entries(SCREEN_RES).map(([k, v]) => [k, v.label]), screenChanged),
     fpsRow,
     now, again,
+    h('h4', null, icon('refresh', 15), 'Slow connection'),
+    pick('Delay', 'late', LATE, () => { applyLate(); wait.textContent = lateNote(); }, true), wait,
     h('p', { class: 'q-note' }, SOURCE_NOTE));
   const layer = $('#layer');
   layer.append(el);
@@ -3084,7 +3205,8 @@ function showStage(on) {
 function dropTile(k) {
   const t = V.tiles.get(k);
   if (!t) return;
-  if (document.fullscreenElement === t.el) document.exitFullscreen().catch(() => {});
+  if (isFull(t)) leaveFull(t);
+  clearTimeout(t.idle); clearTimeout(t.single);
   t.video.srcObject = null;
   t.el.remove();
   V.tiles.delete(k);
@@ -3094,14 +3216,146 @@ function dropTile(k) {
 // Moving a tile in the page ends its full screen, so a full-screen tile ignores this.
 function toggleFocus(k) {
   const t = V.tiles.get(k);
-  if (t && document.fullscreenElement === t.el) return;
+  if (t && isFull(t)) return;
+  for (const x of [t, V.tiles.get(V.focus)]) if (x) setZoom(x, 1);
   V.focus = V.focus === k ? null : k;
   renderStage();
 }
 
-function fullscreen(el) {
-  if (document.fullscreenElement === el) document.exitFullscreen().catch(() => {});
-  else if (el.requestFullscreen) el.requestFullscreen().catch(() => toast('Full screen is not available here.'));
+// iPhones have no full screen for a page's own elements: there the tile
+// fills the window instead (class "full").
+const isFull = (t) => document.fullscreenElement === t.el || V.full === t;
+function leaveFull(t) {
+  if (document.fullscreenElement === t.el) document.exitFullscreen().catch(() => {});
+  if (V.full === t) { V.full = null; fullChanged(); }
+}
+function fullscreen(t) {
+  if (isFull(t)) return leaveFull(t);
+  const fill = () => { if (V.tiles.get(t.k) === t) { V.full = t; fullChanged(); } };
+  if (t.el.requestFullscreen) t.el.requestFullscreen().catch(fill); else fill();
+}
+function fullChanged() {
+  document.body.classList.toggle('has-full', !!V.full);
+  for (const t of V.tiles.values()) {
+    const full = isFull(t);
+    if (full === t.el.classList.contains('full')) continue;
+    t.el.classList.toggle('full', full);
+    setBtn(t.fs, full ? 'shrink' : 'fullscreen', full ? 'Leave full screen' : 'Full screen');
+    setZoom(t, 1);
+    showTools(t);
+    if (full) holdTurn(t);
+  }
+  if (!document.fullscreenElement && screen.orientation && screen.orientation.unlock) { try { screen.orientation.unlock(); } catch { /* not a phone */ } }
+}
+// On a phone, full screen turns with the picture: a wide one fills the phone
+// held sideways. Browsers that cannot do this follow the phone as usual.
+function holdTurn(t) {
+  if (!touchy() || document.fullscreenElement !== t.el || !screen.orientation || !screen.orientation.lock) return;
+  try { screen.orientation.lock(t.el.classList.contains('tall') ? 'portrait' : 'landscape').catch(() => {}); } catch { /* not here */ }
+}
+// The buttons on a picture show while the mouse moves over it, or after a tap.
+function showTools(t) {
+  t.el.classList.add('show');
+  clearTimeout(t.idle);
+  t.idle = setTimeout(() => { if (!touchy() && t.tools.matches(':hover')) showTools(t); else t.el.classList.remove('show'); }, 2500);
+}
+// Which way the picture lies, after turning it by hand.
+function shape(t) {
+  const deg = V.turns.get(t.k) || 0, v = t.video, side = deg % 180 !== 0;
+  const pw = side ? v.videoHeight : v.videoWidth, ph = side ? v.videoWidth : v.videoHeight;
+  t.el.classList.toggle('side', side);
+  t.el.classList.toggle('tall', ph > pw);
+  v.style.setProperty('--turn', deg + 'deg');
+}
+function turnTile(t) {
+  V.turns.set(t.k, ((V.turns.get(t.k) || 0) + 90) % 360);
+  setZoom(t, 1);
+  shape(t);
+  holdTurn(t);
+}
+// Zoom: only the large or full-screen picture, and only for you.
+const canZoom = (t) => !t.video.hidden && (isFull(t) || V.focus === t.k);
+function setZoom(t, s, x = 0, y = 0) {
+  s = Math.min(8, Math.max(1, s));
+  if (s < 1.02) s = 1;
+  const mx = (s - 1) * t.el.clientWidth / 2, my = (s - 1) * t.el.clientHeight / 2;
+  t.z = { s, x: Math.min(mx, Math.max(-mx, x)), y: Math.min(my, Math.max(-my, y)) };
+  for (const [k, v] of [['--zoom', s], ['--zx', t.z.x + 'px'], ['--zy', t.z.y + 'px']]) t.video.style.setProperty(k, v);
+  t.el.classList.toggle('zoomed', s > 1);
+  t.zoomOut.hidden = s === 1;
+  t.zoomOut.textContent = s.toFixed(1) + '×';
+}
+// Zooms so that what is at this place on the screen stays there, moved by
+// as much as the fingers moved.
+function zoomAt(t, s, cx, cy, dx = 0, dy = 0) {
+  const r = t.el.getBoundingClientRect(), px = cx - r.left - r.width / 2, py = cy - r.top - r.height / 2;
+  const k = Math.min(8, Math.max(1, s)) / t.z.s;
+  setZoom(t, s, px - (px - t.z.x) * k + dx, py - (py - t.z.y) * k + dy);
+}
+function tileTouch(t) {
+  const { el } = t, pts = new Map(); // fingers on the picture
+  let dragged = false, start = null, touch = false, tapped = -1e9;
+  // (Not "contains": a button that changes its icon has let go of the one that was clicked.)
+  const own = (e) => e.composedPath().includes(t.tools);
+  const middle = () => {
+    const [a, b] = [...pts.values()];
+    return b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) } : { x: a.x, y: a.y, d: 0 };
+  };
+  el.addEventListener('pointerdown', (e) => {
+    touch = e.pointerType !== 'mouse';
+    if (!pts.size) { dragged = false; start = { x: e.clientX, y: e.clientY }; }
+    if (own(e) || !canZoom(t) || (!touch && e.button) || pts.size > 1) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  });
+  el.addEventListener('pointermove', (e) => {
+    // A mouse that lies still can send these too, when the page moves under it.
+    if (e.pointerType === 'mouse' && (e.movementX || e.movementY)) showTools(t);
+    if (!pts.has(e.pointerId)) return;
+    const a = middle();
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const b = middle();
+    if (!dragged && (pts.size > 1 || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8)) {
+      dragged = true;
+      // A mouse may leave the tile while dragging; from here on it belongs to it. Fingers always do.
+      if (!touch) { try { el.setPointerCapture(e.pointerId); } catch { /* already gone */ } }
+    }
+    if (pts.size > 1 && a.d > 10) zoomAt(t, t.z.s * b.d / a.d, a.x, a.y, b.x - a.x, b.y - a.y);
+    else if (pts.size === 1 && dragged && t.z.s > 1) setZoom(t, t.z.s, t.z.x + b.x - a.x, t.z.y + b.y - a.y);
+  });
+  const up = (e) => { pts.delete(e.pointerId); };
+  for (const n of ['pointerup', 'pointercancel']) el.addEventListener(n, up);
+  el.addEventListener('pointerleave', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    if (!dragged) pts.delete(e.pointerId);
+    clearTimeout(t.idle); el.classList.remove('show');
+  });
+  // A touchpad pinch arrives as a wheel with Ctrl.
+  el.addEventListener('wheel', (e) => {
+    if (!canZoom(t)) return;
+    e.preventDefault();
+    const d = Math.max(-60, Math.min(60, e.deltaMode ? e.deltaY * 20 : e.deltaY));
+    zoomAt(t, t.z.s * Math.exp(-d * (e.ctrlKey ? 0.01 : 0.003)), e.clientX, e.clientY);
+  }, { passive: false });
+  // One click or tap makes the tile large, or small again. Two go to full
+  // screen with a mouse, and zoom with a finger.
+  el.addEventListener('click', (e) => {
+    if (own(e)) return showTools(t);
+    if (dragged) { dragged = false; return; }
+    const quick = performance.now() - tapped < 320, shown = el.classList.contains('show');
+    tapped = quick ? -1e9 : performance.now();
+    clearTimeout(t.single);
+    if (touch) showTools(t);
+    if (!canZoom(t)) { if (!isFull(t)) toggleFocus(t.k); return; }
+    if (quick) {
+      if (!touch) fullscreen(t);
+      else if (t.z.s > 1) setZoom(t, 1);
+      else zoomAt(t, 2.5, e.clientX, e.clientY);
+    } else if (!touch || shown) {
+      t.single = setTimeout(() => {
+        if (!isFull(t)) { if (V.focus === t.k) toggleFocus(t.k); } else if (touch) el.classList.remove('show');
+      }, 330);
+    }
+  });
 }
 
 // Creates a tile once and then only updates it, so its video never restarts.
@@ -3110,8 +3364,7 @@ function tile(k, uid, f) {
   let t = V.tiles.get(k);
   if (!t) {
     const el = h('div', { class: 'tile' + (screen ? ' screen' : ''), tabIndex: 0, role: 'button',
-      onclick: () => { if (document.fullscreenElement !== el) toggleFocus(k); },
-      onkeydown: (e) => { if (e.target === el && document.fullscreenElement !== el && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleFocus(k); } } });
+      onkeydown: (e) => { if (e.target === el && !isFull(t) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleFocus(k); } } });
     if (!screen) el.dataset.vu = uid; // speaking ring, same as the channel list
     const video = h('video', { autoplay: true, playsInline: true, muted: true });
     video.muted = true; // sound plays through the audio elements
@@ -3120,27 +3373,32 @@ function tile(k, uid, f) {
     const quality = screen && h('span', { class: 'screen-quality', hidden: true,
       title: mine ? 'What you send' : 'What is shown here' });
     const stats = h('div', { class: 'tile-stats', hidden: true, 'aria-hidden': 'true' });
-    el.append(video, av, label, stats);
-    if (screen) {
-      el.append(h('button', { class: 'ibtn fs', type: 'button', title: 'Full screen', 'aria-label': 'Full screen',
-        onclick: (e) => { e.stopPropagation(); fullscreen(el); } }, icon('fullscreen', 16)));
-    } else if (!mine) {
-      // Volume and mute for this person. Keys must not reach the tile (it would enlarge).
+    const tool = (cls, ic, text, fn) => { const b = h('button', { class: 'ibtn ' + cls, type: 'button', onclick: fn }); setBtn(b, ic, text); return b; };
+    const zoomOut = h('button', { class: 'ibtn zoom', type: 'button', title: 'Zoom out', hidden: true, onclick: () => setZoom(t, 1) });
+    const fs = tool('fs', 'fullscreen', 'Full screen', () => fullscreen(t));
+    const tools = h('div', { class: 'tile-tools' }, zoomOut, tool('turn', 'rotate', 'Rotate', () => turnTile(t)), fs);
+    el.append(video, av, label, stats, tools);
+    if (!screen && !mine) {
+      // Volume and mute for this person.
       const more = h('button', { class: 'ibtn more', type: 'button', title: 'Volume and mute', 'aria-label': 'Volume and mute for ' + uname(uid),
         onclick: (e) => { e.stopPropagation(); openPop(uid, more); } }, icon('more', 16));
-      el.append(more);
+      tools.append(more);
     }
-    t = { el, video, av, label, quality, stats, key: '' };
+    t = { k, el, video, av, label, quality, stats, tools, fs, zoomOut, key: '' };
     V.tiles.set(k, t);
+    setZoom(t, 1); shape(t); tileTouch(t);
+    video.addEventListener('resize', () => { shape(t); if (isFull(t)) holdTurn(t); });
   }
   const stream = screen ? (mine ? V.screenStream : hubStream(uid, 'screen'))
     : f.video ? (mine ? V.camStream : hubStream(uid, 'cam')) : null;
   if (t.video.srcObject !== (stream || null)) {
     if (t.quality) t.quality.hidden = true;
     t.video.srcObject = stream || null;
+    if (!stream) { if (isFull(t)) leaveFull(t); setZoom(t, 1); }
     if (stream) t.video.play().catch(() => {});
   }
   t.video.hidden = !stream;
+  t.el.classList.toggle('empty', !stream);
   t.av.hidden = !!stream;
   const name = uname(uid);
   const u = S.users.get(uid);
@@ -3152,7 +3410,7 @@ function tile(k, uid, f) {
     t.label.replaceChildren(h('span', null, screen ? name + '’s screen' : name), ...(screen ? [t.quality] : voiceMarks(f)));
     t.el.setAttribute('aria-label', (screen ? name + '’s screen' : name) + '. Click to enlarge.');
   }
-  t.el.classList.toggle('mirror', mine && !screen);
+  t.el.classList.toggle('mirror', mine && !screen && !camBack());
   t.el.classList.toggle('speaking', !screen && V.speaking.has(uid));
   return t;
 }
@@ -3415,12 +3673,14 @@ function wire() {
   CTRL.cam = cbtn('cbtn', camToggle);
   CTRL.screen = cbtn('cbtn', screenToggle);
   CTRL.quality = cbtn('cbtn', () => toggleQuality(CTRL.quality));
+  CTRL.flip = cbtn('cbtn', camFlip);
+  setBtn(CTRL.flip, 'flip', 'Flip camera');
   setBtn(CTRL.quality, 'sliders', 'Video quality');
   CTRL.quality.setAttribute('aria-haspopup', 'dialog');
   CTRL.quality.setAttribute('aria-expanded', 'false');
   const leave = cbtn('cbtn leave', voiceLeave);
   setBtn(leave, 'leave', 'Leave call');
-  $('#callBar').append(CTRL.mic, CTRL.cam, CTRL.screen, CTRL.quality, leave);
+  $('#callBar').append(CTRL.mic, CTRL.cam, CTRL.flip, CTRL.screen, CTRL.quality, leave);
   CTRL.dockName = h('span');
   CTRL.dockCam = cbtn('ibtn', camToggle);
   CTRL.dockScreen = cbtn('ibtn', screenToggle);
@@ -3436,8 +3696,11 @@ function wire() {
   document.addEventListener('keydown', (e) => {
     // Escape leaves focus mode, unless a dialog is open (it closes that instead).
     // In full screen, Escape only leaves full screen.
-    if (e.key === 'Escape' && V.stage && V.focus && !document.fullscreenElement && !$('#layer').children.length) { V.focus = null; renderStage(); }
+    if (e.key !== 'Escape' || $('#layer').children.length) return;
+    if (V.full) leaveFull(V.full);
+    else if (V.stage && V.focus && !document.fullscreenElement) toggleFocus(V.focus);
   });
+  document.addEventListener('fullscreenchange', fullChanged);
 
   $('#tabLogin').onclick = () => setAuthMode('login');
   $('#tabRegister').onclick = () => setAuthMode('register');

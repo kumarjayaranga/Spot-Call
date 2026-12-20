@@ -23,8 +23,12 @@ the host's PC.
 - **A volume for each person**, from 0 to 300%, and **Mute for me**.
   Admins can also mute someone for everyone.
 - **Camera up to 4K at 60 FPS and screen sharing up to 4K at 120 FPS**,
-  sent at exactly the size and frame rate you choose. A slow connection
-  adds delay instead of lowering the quality.
+  sent at exactly the size and frame rate you choose. You also choose what
+  a slow connection does: add up to 10 or 30 seconds of delay, or stay live
+  with a less sharp picture.
+- **Pictures you can zoom, turn and show in full screen**, and a phone
+  layout with a button to flip the camera.
+- **An invite link with an optional password.**
 - **Updates from inside the program**, on request or automatically.
 - **A settings window** with sections for your account, voice, video,
   screen share, notifications, appearance, updates and about.
@@ -82,13 +86,18 @@ The same link works for everyone, on any network, and never changes:
 - Without Spot, the page shows **Download Spot** and **Join in browser**.
   After installing, Spot asks once whether to join that server.
 
+The owner can set a **password for the link** in the same window (click the
+link icon at the top left). The link stays the same; send the password
+separately. People who already have an account do not need it.
+
 Closing the window keeps the server running in the system tray; use the
 tray icon to open it again or to quit.
 
 ## Join a server
 
 Open the invite link. That is all; then create an account. Anyone who has
-the link can create one.
+the link can create one, unless the owner has set an invite password: then
+new people have to type that too.
 
 You can also paste the link into **Join a server** in Spot.
 
@@ -195,7 +204,18 @@ remembers who is muted until it is restarted.
 ## Video and screen share quality
 
 Everyone in the call gets exactly the resolution and frame rate you
-choose, always equally sharp, on a good or a bad connection:
+choose. What a slow connection does to it is your choice, under **Delay**
+in Settings → Video, or in the **Video quality** menu in the call:
+
+| Delay | On a slow connection |
+| --- | --- |
+| No delay | The picture stays live (about half a second behind in our tests) and gets less sharp. When that is not enough, some pictures are left out. |
+| Up to 10 seconds (the default) | Every picture stays sharp and arrives later, at most 10 seconds. |
+| Up to 30 seconds | The same, at most 30 seconds. |
+
+The choice is made by the person who sends, for everyone who watches. With
+No delay, one viewer on a slow connection makes the picture less sharp for
+all of them. More about the other two:
 
 - Your PC encodes each picture once, with a fixed sharpness, and uses as
   much bandwidth as that takes. A still screen needs next to nothing, a
@@ -203,9 +223,9 @@ choose, always equally sharp, on a good or a bad connection:
 - Nothing is dropped when the network is slow. The picture arrives later
   instead, and the tile shows how far behind it is once that is more than
   a second. Voice stays live.
-- Someone more than 10 seconds behind jumps forward to the present, and
+- Someone further behind than that jumps forward to the present, and
   both of you get a note. Then the connection is too slow for the chosen
-  quality, and a lower setting fits better.
+  quality, and a lower setting or No delay fits better.
 
 You send your picture once, to the host, and the host passes it on to
 every viewer. So the host needs the fastest upload: the bandwidth of the
@@ -225,6 +245,20 @@ chosen, and a camera that cannot reach the chosen setting sends its best.
 **Source quality** sends the full screen or window at its own frame rate.
 Turn on **Settings → Video → Show call stats** to see the size, frames per
 second, bandwidth and delay on every tile.
+
+### On the picture
+
+Move the mouse over a picture (or tap it) to see its buttons: turn it by 90°,
+full screen, and volume. They go away again after a moment.
+
+- Click a picture to make it large, and click again to go back. Double-click
+  for full screen.
+- On the large picture, pinch with two fingers, or use the mouse wheel, to
+  zoom in and out. Drag to move around. On a phone, double-tap zooms too.
+- Zoom and turning are only for you; the others see no change.
+- On a phone, the round arrow in the camera button flips between the front
+  and back camera. The picture follows when you turn the phone, for you and
+  for the others.
 
 Lower settings apply during a share. If you raise the settings above
 the original capture limits, Spot prompts you to stop and share again.
@@ -271,7 +305,9 @@ a web browser; elsewhere that needs `cloudflared` installed. Only tested on Wind
   limited.
 - Uploaded files are served as downloads unless they are common image
   types, and never run in the page.
-- Anyone with the invite code can create an account. If a code leaks,
+- Anyone with the invite code can create an account, unless there is an
+  invite password. The host checks it, so it holds for every way in. It is
+  stored as an Argon2id hash, and wrong guesses are rate limited. If a code leaks,
   ban the unwanted accounts; to change the code, stop the server, delete
   `data/internet.key` and start again (everyone then needs the new code).
 - Changing your password signs out every other device at once.
@@ -290,7 +326,7 @@ a web browser; elsewhere that needs `cloudflared` installed. Only tested on Wind
   2025 laptop (Radeon 860M) in our test; 4K at 120 FPS did not. Many
   cameras give 30 FPS at most at their highest resolution.
 - Video runs about 0.2 seconds behind voice on a good connection, and up
-  to 10 seconds on a bad one.
+  to 10 or 30 seconds on a bad one, as chosen.
 - Camera and screen sharing need the Spot program or a current browser
   (tested with Edge).
 - A running screen share cannot go above the resolution and frame rate
@@ -306,15 +342,17 @@ a web browser; elsewhere that needs `cloudflared` installed. Only tested on Wind
 - Volume above 100% needs the program's sound engine (Web Audio). If it
   cannot start, voices still play, at 100% at most.
 - Some mobile browsers cannot share the screen. Joining in a browser was
-  tested with Edge on Windows only.
+  tested with Edge on Windows only, with the phone layout in its phone mode.
+- iPhones have no real full screen for a page. There the picture fills the
+  browser window instead.
 - Automatic updates and the "Saved to Downloads" notes exist in the
   desktop program only. In a web browser, downloads go wherever the
   browser puts them.
 - Removing an attachment before sending frees its space in the 200 MB
   allowance at once. An upload cancelled in its last moment ("finishing…")
   may still be stored, and then counts until the 24-hour clean-up.
-- Anyone with the invite code can sign up, and there is no switch yet to
-  close sign-up. Banned accounts do not count toward the 10,000-account
+- Without an invite password, anyone with the invite code can sign up.
+  Banned accounts do not count toward the 10,000-account
   limit.
 - An error while you join a voice channel (for example sending too fast)
   cancels the join; click the channel again.

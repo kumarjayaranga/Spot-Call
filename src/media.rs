@@ -8,8 +8,11 @@
 //! frames on to everyone in the same voice channel, with a queue for each
 //! viewer, so one slow viewer does not hold up the others.
 //!
-//! A viewer who is more than `MAX_BEHIND` behind jumps forward to the
-//! newest full picture; size, frame rate and sharpness never change.
+//! How far a viewer may fall behind is the sender's choice and comes with
+//! each frame: 10 or 30 seconds, after which they jump forward to the newest
+//! full picture while size, frame rate and sharpness never change. Or "no
+//! delay": then pictures never wait, and when a viewer's connection cannot
+//! keep up the sender is told, who makes the pictures less sharp.
 
 use crate::{util, App};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -32,6 +35,8 @@ const ACK: u8 = 2;
 /// the JSON description that follows (u16), share number (u16).
 const HEAD: usize = 24;
 const KEY: u8 = 1;
+const LIVE: u8 = 4;
+const LONG: u8 = 8;
 
 /// Kinds: 1 camera, 2 screen, 3 the screen's sound, 4 voice.
 const CAMERA: u8 = 1;
@@ -40,9 +45,26 @@ const VOICE: u8 = 4;
 
 /// One 4K picture at the highest quality stays well below this.
 const MAX_FRAME: usize = 16 * 1024 * 1024;
-const MAX_BEHIND_MS: f64 = 10_000.0;
 /// A queue this large jumps forward too (10 seconds at about 130 Mbps).
 const MAX_QUEUE: usize = 160 * 1024 * 1024;
+/// The same for 30 seconds, at about 85 Mbps.
+const MAX_LONG_QUEUE: usize = 320 * 1024 * 1024;
+/// Live: how long a picture may wait here, and from when on the sender is
+/// told that it does.
+const LIVE_WAIT: Duration = Duration::from_millis(600);
+const LIVE_SLOW: Duration = Duration::from_millis(150);
+/// Live: how much longer than the way there and back a picture may be
+/// under way before the next one has to wait here, where it can be skipped.
+const LIVE_FLIGHT: Duration = Duration::from_millis(200);
+
+/// How far behind, in ms, is allowed. 0: live.
+fn limit(flags: u8) -> f64 {
+    match flags & (LIVE | LONG) {
+        0 => 10_000.0,
+        LONG => 30_000.0,
+        _ => 0.0,
+    }
+}
 /// What may be on its way to a viewer: about one second of what their
 /// connection carries, so that the rest waits here, where it can be skipped.
 const MIN_FLIGHT: u64 = 512 * 1024;
@@ -74,6 +96,7 @@ enum In {
 struct Item {
     data: Arc<Vec<u8>>,
     at: f64,
+    came: Instant,
     /// A full picture: playing can start here.
     key: bool,
     video: bool,
@@ -86,6 +109,7 @@ struct Queue {
     bytes: usize,
     /// Nothing can be shown until a full picture comes.
     need_key: bool,
+    live: bool,
     /// Bytes sent so far, to share the connection evenly between queues.
     used: u64,
 }
@@ -99,6 +123,12 @@ struct Out {
     /// (when, acked by then), for the last few seconds.
     marks: VecDeque<(Instant, u64)>,
     flight: u64,
+    /// (when, `sent` after it) of what is on its way.
+    flying: VecDeque<(Instant, u64)>,
+    /// The shortest way there and back lately: in the 30 seconds before
+    /// `since`, and after it.
+    trip: (Duration, Duration),
+    since: Instant,
     /// `used` of the queue that was last served.
     turn: u64,
     to: HashSet<u64>,
@@ -111,6 +141,8 @@ enum Push {
     NeedKey,
     /// This viewer was too far behind and jumped forward.
     Skipped,
+    /// Live, and this viewer's connection does not keep up.
+    Slow,
 }
 
 /// One person's media connection.
@@ -134,6 +166,9 @@ impl Peer {
                 acked: 0,
                 marks: VecDeque::new(),
                 flight: if voice { VOICE_FLIGHT } else { MIN_FLIGHT },
+                flying: VecDeque::new(),
+                trip: (Duration::MAX, Duration::MAX),
+                since: Instant::now(),
                 turn: 0,
                 to: HashSet::new(),
                 closed: false,
@@ -169,6 +204,14 @@ impl Peer {
         let now = Instant::now();
         o.acked = total.clamp(o.acked, o.sent);
         let acked = o.acked;
+        while let Some((t, _)) = o.flying.front().copied().filter(|f| f.1 <= acked) {
+            o.flying.pop_front();
+            o.trip.1 = o.trip.1.min(now - t);
+        }
+        if now.duration_since(o.since) > Duration::from_secs(30) {
+            o.trip = (o.trip.1, Duration::MAX);
+            o.since = now;
+        }
         o.marks.push_back((now, acked));
         while o.marks.len() > 2 && now.duration_since(o.marks[0].0) > Duration::from_secs(1) {
             o.marks.pop_front();
@@ -204,6 +247,11 @@ impl Peer {
         if o.sent - o.acked >= flight {
             return Ok(None);
         }
+        // With a live picture among them nothing may pile up on the way.
+        let trip = o.trip.0.min(o.trip.1).min(Duration::from_secs(2));
+        if o.queues.values().any(|q| q.live) && o.flying.front().is_some_and(|f| f.0.elapsed() > trip + LIVE_FLIGHT) {
+            return Ok(None);
+        }
         // The queue that had the least so far goes first.
         let Some(q) = o.queues.values_mut().filter(|q| !q.items.is_empty()).min_by_key(|q| q.used) else {
             return Ok(None);
@@ -213,6 +261,8 @@ impl Peer {
         o.turn = q.used;
         q.used += it.data.len() as u64;
         o.sent += it.data.len() as u64;
+        let sent = o.sent;
+        o.flying.push_back((Instant::now(), sent));
         Ok(Some(Message::Binary(it.data.to_vec())))
     }
 
@@ -223,13 +273,14 @@ impl Peer {
             let q = o.queues.entry((from, false)).or_default();
             let old = util::now_ms() as f64 - VOICE_OLD_MS;
             q.items.retain(|i| i.at > old);
-            q.items.push_back(Item { data: data.clone(), at, key: false, video: false });
+            q.items.push_back(Item { data: data.clone(), at, came: Instant::now(), key: false, video: false });
             q.bytes = q.items.iter().map(|i| i.data.len()).sum();
             drop(o);
             self.wake.notify_one();
             return Push::Ok;
         }
         let video = kind != SOUND;
+        let max = limit(data[2]);
         let mut skipped = 0.0;
         let mut guard = self.out.lock().unwrap();
         let o = &mut *guard;
@@ -249,11 +300,42 @@ impl Peer {
             }
             q.need_key = false;
         }
+        q.live = max == 0.0;
         q.bytes += data.len();
-        q.items.push_back(Item { data: data.clone(), at, key, video });
+        q.items.push_back(Item { data: data.clone(), at, came: Instant::now(), key, video });
+        if q.live {
+            let waited = q.items[0].came.elapsed();
+            let mut to = Push::Ok;
+            if waited > LIVE_WAIT {
+                // On from the newest full picture, or from the next one.
+                let from = q.items.iter().rposition(|i| i.key && i.video);
+                match from {
+                    Some(i) if i > 0 => drop(q.items.drain(..i)),
+                    Some(_) => {}
+                    None => {
+                        q.need_key = q.items.iter().any(|i| i.video) || q.need_key;
+                        q.items.clear();
+                        to = Push::NeedKey;
+                    }
+                }
+                // One full picture and what follows it, still not sent: start again later.
+                if q.items.front().is_some_and(|i| i.came.elapsed() > LIVE_WAIT * 3) {
+                    q.items.clear();
+                    q.need_key = true;
+                    to = Push::NeedKey;
+                }
+                q.bytes = q.items.iter().map(|i| i.data.len()).sum();
+            } else if waited > LIVE_SLOW {
+                to = Push::Slow;
+            }
+            drop(guard);
+            self.wake.notify_one();
+            return to;
+        }
 
         let behind = util::now_ms() as f64 - q.items[0].at;
-        if behind > MAX_BEHIND_MS || q.bytes > MAX_QUEUE {
+        let max_queue = if max > 10_000.0 { MAX_LONG_QUEUE } else { MAX_QUEUE };
+        if behind > max || q.bytes > max_queue {
             if let Some(i) = q.items.iter().rposition(|i| i.key && i.video) {
                 // Sound from before that moment goes too, so both stay together.
                 if i > 0 && q.items[i].at - q.items[0].at > 1000.0 {
@@ -264,7 +346,7 @@ impl Peer {
                 skipped = behind;
                 q.items.clear();
             }
-            if q.bytes > MAX_QUEUE && skipped == 0.0 {
+            if q.bytes > max_queue && skipped == 0.0 {
                 // One picture after another without a full one in between.
                 q.items.clear();
                 q.need_key = true;
@@ -274,7 +356,7 @@ impl Peer {
         drop(guard);
         self.wake.notify_one();
         if skipped > 0.0 {
-            self.tell(json!({ "t": "skipped", "user": from, "ms": skipped.round() }));
+            self.tell(json!({ "t": "skipped", "user": from, "ms": skipped.round(), "max": max }));
             return Push::Skipped;
         }
         Push::Ok
@@ -406,13 +488,22 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
         to.iter().filter_map(|c| m.get(&(*c, me.voice)).cloned()).collect()
     };
     let data = Arc::new(b);
-    let mut want = false;
+    let (mut want, mut slow) = (false, false);
     for p in &peers {
         match p.push(me.uid, kind, key, at, &data) {
             Push::Ok => {}
-            Push::NeedKey => want = true,
-            Push::Skipped => me.tell(json!({ "t": "viewerslow", "user": p.uid })),
+            Push::NeedKey => {
+                want = true;
+                slow |= limit(data[2]) == 0.0;
+            }
+            Push::Slow => slow = true,
+            Push::Skipped => me.tell(json!({ "t": "viewerslow", "user": p.uid, "max": limit(data[2]) })),
         }
+    }
+    // (255 is no lane: the time of the last such message.)
+    if slow && asked.get(&(kind, 255)).is_none_or(|t| t.elapsed() > Duration::from_millis(200)) {
+        asked.insert((kind, 255), Instant::now());
+        me.tell(json!({ "t": "pressure", "kind": if kind == SOUND { 2 } else { kind } }));
     }
     // Someone new is watching. At most one extra full picture a second:
     // they are large, and everyone gets them.

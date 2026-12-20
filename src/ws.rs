@@ -275,7 +275,7 @@ fn ready(app: &App, me: &User, addr: SocketAddr, media: &str) -> Value {
     json!({
         "t": "ready",
         "me": me.id,
-        "server": { "name": *app.name.read().unwrap(), "version": crate::VERSION },
+        "server": { "name": *app.name.read().unwrap(), "version": crate::VERSION, "locked": app.invite_lock.read().unwrap().is_some() },
         "users": users,
         "online": app.online().into_iter().collect::<Vec<_>>(),
         "channels": channels,
@@ -727,8 +727,8 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 return Err("Give the server a name.".into());
             }
             app.store.meta_set("name", &name).map_err(db)?;
-            *app.name.write().unwrap() = name.clone();
-            app.send_all(&json!({ "t": "server", "name": name }));
+            *app.name.write().unwrap() = name;
+            app.send_all(&app.server_json());
         }
 
         // ---- voice ----------------------------------------------------------

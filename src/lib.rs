@@ -93,6 +93,8 @@ pub struct App {
     pub users: RwLock<HashMap<u64, User>>,
     pub channels: RwLock<Vec<Channel>>,
     pub name: RwLock<String>,
+    /// Salt and hash of the invite password, when new people need one.
+    pub invite_lock: RwLock<Option<(String, String)>>,
     pub conns: Mutex<HashMap<u64, Conn>>,
     pub voice: Mutex<HashMap<u64, Voice>>,
     /// Media connections, by the main connection they belong to and whether
@@ -372,6 +374,11 @@ impl App {
         }
     }
 
+    /// What everyone may know about the server.
+    pub fn server_json(&self) -> serde_json::Value {
+        json!({ "t": "server", "name": *self.name.read().unwrap(), "locked": self.invite_lock.read().unwrap().is_some() })
+    }
+
     /// The code people type to join from another network.
     pub fn invite(&self) -> Option<&str> {
         self.internet.as_ref().map(|h| h.code())
@@ -406,6 +413,9 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         Some(n) => n,
         None => "Spot".to_string(),
     };
+
+    // "salt:hash", or empty when it was taken away.
+    let invite_lock = store.meta_get("invite_lock")?.and_then(|v| v.split_once(':').map(|(s, h)| (s.to_string(), h.to_string())));
 
     // Bind before building state so a busy port is reported to the caller.
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.port))
@@ -452,6 +462,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         users: RwLock::new(users),
         channels: RwLock::new(channels),
         name: RwLock::new(name),
+        invite_lock: RwLock::new(invite_lock),
         conns: Mutex::new(HashMap::new()),
         voice: Mutex::new(HashMap::new()),
         media: Mutex::new(HashMap::new()),

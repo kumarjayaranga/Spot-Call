@@ -4,15 +4,26 @@
 //
 // Sending: takes pictures from the camera or screen at exactly the chosen
 // rate, encodes each one once with a fixed sharpness, and sends them all.
+// With "No delay" chosen it is the other way round: pictures are sharp as
+// long as the connection carries them, and never wait.
 // Receiving: keeps a short, growing and shrinking store of frames, so that
 // an uneven network shows up as delay and not as lost or blurry pictures.
 
 const FRAME = 1, ACK = 2, HEAD = 24;
 const KEY = 1, LANEKEY = 2;
 const CAMERA = 1, SCREEN = 2, SOUND = 3, VOICE = 4;
-const MAX_BEHIND = 10000; // ms; further behind than this jumps to live
+// How far behind a picture may fall before it jumps to live is the sender's
+// choice and travels with each frame. 0: live, it never waits.
+const LIVE = 4, LONG = 8;
+const limitOf = (flags) => (flags & LIVE ? 0 : flags & LONG ? 30000 : 10000);
+let late = 10000;
+const lateFlag = () => (late === 0 ? LIVE : late > 10000 ? LONG : 0);
+const LIVE_JUMP = 700; // ms; what "never waits" allows for a short hiccup
 const KEY_EVERY = 2000; // ms between full pictures, where a jump can land
 const QP = { avc: 23, av1: 96, vp9: 30 }; // sharpness: lower is sharper and larger
+const QP_MAX = { avc: 44, av1: 210, vp9: 56 }; // the least sharp, for a live picture on a slow connection
+// Phones hand over the picture as the sensor sees it, with a note of how to turn it.
+const CAN_TURN = 'rotation' in VideoFrame.prototype;
 const MIN_FLIGHT = 512 * 1024, MAX_FLIGHT = 24 * 1024 * 1024;
 
 let ws = null, url = '', key = '', open = false, stopped = false, retry = 0;
@@ -29,9 +40,14 @@ const now = () => performance.now();
 // Both sides stamp and play frames by the server's clock. The answer that
 // came back fastest says best how far ours is off.
 let offset = null, clocks = [];
+// The shortest way there and back, in the minute before and in this one. On a
+// busy connection the answers wait too, so the latest ones say nothing.
+let trips = [Infinity, Infinity], tripAt = 0;
 const serverNow = () => now() + offset;
 function onClock(m) {
   const t = now(), rtt = t - m.c;
+  if (t - tripAt > 60000) { trips = [trips[1], Infinity]; tripAt = t; }
+  trips[1] = Math.min(trips[1], rtt);
   clocks.push({ rtt, off: m.s + rtt / 2 - t });
   if (clocks.length > 15) clocks.shift();
   const best = clocks.reduce((a, b) => (b.rtt < a.rtt ? b : a));
@@ -53,20 +69,21 @@ function connect() {
     if (typeof e.data !== 'string') return onBinary(e.data);
     const m = JSON.parse(e.data);
     if (m.t === 'clock') { onClock(m); if (!open) ready(); }
-    else if (m.t === 'opened') { clocks = []; askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); if (voice) tell({ t: 'to', users: to }); }
+    else if (m.t === 'opened') { clocks = []; trips = [Infinity, Infinity]; tripAt = now(); askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); if (voice) tell({ t: 'to', users: to }); }
     else if (m.t === 'key') { const c = casts.get(m.kind); if (c) c.wantKey = true; }
+    else if (m.t === 'pressure') { const c = casts.get(m.kind); if (c) c.pressed = now(); }
     else if (m.t === 'skipped' || m.t === 'viewerslow') post(m);
   };
   me.onclose = () => {
     if (me !== ws) return;
     open = false; ws = null;
-    out.length = 0; outBytes = 0;
+    out.length = 0; outBytes = 0; flying.length = 0;
     if (!stopped) setTimeout(connect, Math.min(5000, 300 * 2 ** retry++));
   };
 }
 function ready() {
   open = true; retry = 0;
-  sent = acked = 0; marks = []; flight = MIN_FLIGHT;
+  sent = acked = 0; marks = []; flight = MIN_FLIGHT; flying.length = 0;
   for (const c of casts.values()) c.wantKey = true;
 }
 const tell = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
@@ -76,13 +93,20 @@ setInterval(() => { if (ws) askClock(); }, 2000);
 // ---- sending queue ----
 // About one second of what the connection carries is handed over at a
 // time. The rest waits here, where it can still be skipped.
-const out = []; // { buf, at, key, kind }
+const out = []; // { buf, at, key, kind, t }
+const flying = []; // [when it was made, `sent` after it]: on its way to the host
+// How long the oldest picture is already under way, without the time the
+// way itself takes.
+function lag() {
+  const t = flying.length ? flying[0][0] : out.length ? out[0].t : null;
+  return t == null ? 0 : now() - t - Math.min(trips[0], trips[1], 1000);
+}
 let outBytes = 0, sent = 0, acked = 0, marks = [], flight = MIN_FLIGHT;
 function push(buf, at, isKey, kind) {
   if (!open) return;
-  out.push({ buf, at, key: isKey, kind }); outBytes += buf.byteLength;
+  out.push({ buf, at, key: isKey, kind, t: now() }); outBytes += buf.byteLength;
   const behind = serverNow() - out[0].at;
-  if (behind > MAX_BEHIND) {
+  if (behind > (late || 1500)) {
     // Camera and screen are each cut at their own newest full picture.
     const from = new Map();
     for (const i of out) if (i.key) from.set(i.kind, i.at);
@@ -92,7 +116,7 @@ function push(buf, at, isKey, kind) {
     if (keep.length < out.length && keep.length && keep[0].at - oldest > 1000) {
       out.length = 0; out.push(...keep);
       outBytes = out.reduce((a, i) => a + i.buf.byteLength, 0);
-      post({ t: 'sendskipped', ms: behind });
+      if (late) post({ t: 'sendskipped', ms: behind, max: late });
     }
   }
   flush();
@@ -101,11 +125,13 @@ function flush() {
   while (open && out.length && sent - acked < flight) {
     const i = out.shift();
     outBytes -= i.buf.byteLength; sent += i.buf.byteLength;
+    flying.push([i.t, sent]);
     ws.send(i.buf);
   }
 }
 function onAck(total) {
   acked = Math.max(acked, Math.min(total, sent));
+  while (flying.length && flying[0][1] <= acked) flying.shift();
   const t = now();
   marks.push([t, acked]);
   while (marks.length > 2 && t - marks[0][0] > 1000) marks.shift();
@@ -140,7 +166,7 @@ async function pickEncoder(w, h, fps) {
     }
   }
   for (const [cfg, name] of tries) {
-    try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) return { cfg, qp: name ? { [name]: { quantizer: QP[name] } } : null }; } catch { /* next */ }
+    try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) return { cfg, name }; } catch { /* next */ }
   }
   return null;
 }
@@ -152,6 +178,7 @@ class Cast {
     this.wantKey = true; this.keyAt = 0; this.keys = 0;
     this.encs = []; this.w = this.h = 0; this.busy = false; this.dead = false;
     this.skips = []; this.st = { frames: 0, bytes: 0, fresh: 0 };
+    this.rot = 0; this.worse = 0; this.worseAt = 0; this.calm = 0; this.pressed = -1e9;
   }
   // A picture from the camera or screen. Which ones are used is decided by
   // an even beat at the chosen rate; pictures in between are left out.
@@ -176,14 +203,28 @@ class Cast {
     }
     if (t - this.slot > 1000) this.slot = t;
   }
-  async setup(w, h) {
+  // Live: how sharp the next picture may be. Returns false to leave it out.
+  adapt(t) {
+    if (late) { this.worse = 0; return true; }
+    const l = lag(), slow = l > 120 || t - this.pressed < 300;
+    if (slow) {
+      this.calm = t;
+      if (t - this.worseAt > 250) { this.worseAt = t; this.worse = Math.min(1, this.worse + (l > 300 ? 0.3 : 0.12)); }
+    } else if (this.worse && t - this.calm > 1500 && t - this.worseAt > 500) { this.worseAt = t; this.worse = Math.max(0, this.worse - 0.04); }
+    return l < 250;
+  }
+  options() {
+    const n = this.pick.name;
+    return n ? { [n]: { quantizer: Math.round(QP[n] + (QP_MAX[n] - QP[n]) * this.worse) } } : {};
+  }
+  async setup(w, h, rot) {
     this.busy = true;
     const fps = this.fps || 60;
     const pick = await pickEncoder(w, h, fps);
     if (this.dead) return;
     this.reset();
     if (!pick) { post({ t: 'noencoder', kind: this.kind }); this.stop(); return; }
-    this.pick = pick; this.w = w; this.h = h;
+    this.pick = pick; this.w = w; this.h = h; this.rot = rot;
     // One encoder of a graphics chip manages about 1080p at 60. For more,
     // several take turns, each with its own every second, third… picture.
     this.lanes = this.lanes || clamp(Math.ceil(w * h * fps / 130e6), 1, 4);
@@ -192,7 +233,7 @@ class Cast {
   }
   encoder(lane) {
     const { cfg } = this.pick, share = this.share;
-    const info = new TextEncoder().encode(JSON.stringify({ codec: cfg.codec, w: this.w, h: this.h, fps: this.fps, lanes: this.lanes }));
+    const info = new TextEncoder().encode(JSON.stringify({ codec: cfg.codec, w: this.w, h: this.h, rot: this.rot || undefined, fps: this.fps, lanes: this.lanes }));
     const enc = new VideoEncoder({
       output: (c) => {
         if (share !== this.share || this.dead) return;
@@ -201,7 +242,7 @@ class Cast {
         const num = enc.nums.shift();
         // Only the first lane's full picture is a place to start from: the
         // other lanes' follow right after it.
-        head(d, this.kind, first ? LANEKEY | (lane === 0 ? KEY : 0) : 0, lane, num, c.timestamp / 1000, inf.length, share);
+        head(d, this.kind, lateFlag() | (first ? LANEKEY | (lane === 0 ? KEY : 0) : 0), lane, num, c.timestamp / 1000, inf.length, share);
         new Uint8Array(buf, HEAD).set(inf);
         c.copyTo(new Uint8Array(buf, HEAD + inf.length));
         this.st.frames++; this.st.bytes += buf.byteLength; this.st.lag = Math.max(this.st.lag || 0, serverNow() - c.timestamp / 1000);
@@ -231,14 +272,19 @@ class Cast {
     this.encs = []; this.w = this.h = 0; this.n = 0; this.turn = 0; this.keys = 0;
     this.nextOut = 0; this.done = new Map();
     this.share = shares = (shares + 1) % 65536;
-    this.wantKey = true;
+    this.wantKey = true; this.shaped = 0;
   }
   encode(t) {
     const src = this.last;
     if (this.busy || !open) return;
-    const w = src.displayWidth & ~1, h = src.displayHeight & ~1;
-    if (w !== this.w || h !== this.h) { if (w > 15 && h > 15) this.setup(w, h); return; }
-    if (this.wantKey || t - this.keyAt > KEY_EVERY) {
+    // Sent the way the sensor sees it; the viewers turn it.
+    const rot = src.rotation || 0, side = rot % 180 !== 0;
+    const w = (side ? src.displayHeight : src.displayWidth) & ~1, h = (side ? src.displayWidth : src.displayHeight) & ~1;
+    if (w !== this.w || h !== this.h || rot !== this.rot) { if (w > 15 && h > 15) this.setup(w, h, rot); return; }
+    if (!this.adapt(t)) return;
+    this.shape();
+    // A full picture is large; live ones come less often, so they hold up less.
+    if (this.wantKey || t - this.keyAt > (late ? KEY_EVERY : 5000)) {
       // Every lane starts again, beginning with the first.
       if (this.turn === 0 && !this.keys) { this.keys = this.lanes; this.keyAt = t; this.wantKey = false; }
     }
@@ -259,11 +305,18 @@ class Cast {
     }
     const keyFrame = this.keys > 0;
     if (keyFrame) this.keys--;
-    const f = new VideoFrame(src, { timestamp: Math.round((t + offset) * 1000) });
+    const f = new VideoFrame(src, { timestamp: Math.round((t + offset) * 1000), ...(rot ? { rotation: 360 - rot } : null) });
     enc.nums.push(this.n++);
-    enc.encode(f, { keyFrame, ...this.pick.qp });
+    enc.encode(f, { keyFrame, ...this.options() });
     f.close();
     this.turn = (this.turn + 1) % this.lanes;
+  }
+  // Encoders that only take a bit rate are told a lower one instead.
+  shape() {
+    const { cfg, name } = this.pick;
+    if (name || Math.abs(this.worse - (this.shaped || 0)) < 0.2 && (this.worse || !this.shaped)) return;
+    this.shaped = this.worse;
+    try { for (const e of this.encs) e.configure({ ...cfg, bitrate: Math.round(cfg.bitrate * (1 - 0.95 * this.worse)) }); this.wantKey = true; } catch { this.reset(); }
   }
   stop() {
     this.dead = true;
@@ -297,7 +350,7 @@ function startSound(stream, bitrate) {
   me.enc = new AudioEncoder({
     output: (c) => {
       const buf = new ArrayBuffer(HEAD + info.length + c.byteLength), d = new DataView(buf), at = c.timestamp / 1000;
-      head(d, kind, KEY, 0, me.num++, at, info.length, me.share);
+      head(d, kind, KEY | (voice ? 0 : lateFlag()), 0, me.num++, at, info.length, me.share);
       new Uint8Array(buf, HEAD).set(info);
       c.copyTo(new Uint8Array(buf, HEAD + info.length));
       if (!voice) push(buf, at, false, SOUND);
@@ -379,7 +432,7 @@ class Show {
     this.uid = uid; this.kind = kind;
     this.store = []; this.pics = []; this.decs = []; this.share = -1; this.next = -1; this.wait = true;
     this.delay = 0; this.late = []; this.cushion = 150; this.stall = -1e9; this.lastTick = now();
-    this.writer = null; this.writing = 0; this.info = null;
+    this.writer = null; this.writing = 0; this.info = null; this.max = 10000;
     this.ears = []; this.adec = null; this.ashare = -1;
     this.st = { shown: 0, bytes: 0, stalls: 0 }; this.shownAt = 0;
     post({ t: 'show', uid, kind });
@@ -390,8 +443,8 @@ class Show {
     const l = serverNow() - at, t = now();
     while (this.late.length && this.late[this.late.length - 1][1] <= l) this.late.pop();
     this.late.push([t, l]);
-    while (this.late[0][0] < t - 8000) this.late.shift();
-    if (!this.delay) this.delay = l + 100;
+    while (this.late[0][0] < t - (this.max ? 8000 : 2500)) this.late.shift();
+    if (!this.delay) this.delay = l + (this.max ? 100 : 30);
     // The first pictures of a share are late (encoders starting up): settle
     // on what the later ones need.
     if (this.begun && t - this.begun > 1000) {
@@ -402,7 +455,7 @@ class Show {
     // Too late to be played in time: the picture stood still. Wait until
     // some are stored, more so when this happens often.
     if (l > this.delay + 5) {
-      this.cushion = t - this.stall < 20000 ? Math.min(2000, this.cushion * 1.6) : Math.max(150, this.cushion / 2);
+      this.cushion = !this.max ? 30 : t - this.stall < 20000 ? Math.min(2000, this.cushion * 1.6) : Math.max(150, this.cushion / 2);
       if (t - this.stall > 1000) this.st.stalls++;
       this.stall = t;
       this.delay = l + this.cushion;
@@ -426,7 +479,7 @@ class Show {
       this.dropDecoders();
     }
     if (this.wait) return;
-    this.next = i.num + 1;
+    this.next = i.num + 1; this.max = limitOf(i.flags);
     this.arrived(i.at);
     if (i.info) this.info = i.info;
     this.store.push(i);
@@ -480,19 +533,21 @@ class Show {
     // Gently towards what is needed: at most 4 % slower, or 2 % faster. After
     // a bad stretch the way back is long, so then it plays clearly faster; with
     // sound not as much, since that also raises its pitch.
-    const need = (this.late.length ? this.late[0][1] : 0) + Math.max(40, this.cushion / 2);
+    const need = (this.late.length ? this.late[0][1] : 0) + (this.max ? Math.max(40, this.cushion / 2) : 15);
+    // Live: what one hiccup added must not stay.
+    if (!this.max && this.delay - need > 600) this.delay = need;
     if (need > this.delay) this.delay += Math.min(need - this.delay, dt * 0.04);
-    else if (need < this.delay - 30) this.delay -= Math.min(this.delay - need, dt * (this.delay - need < 1000 ? 0.02 : this.ears.length ? 0.1 : 0.25));
+    else if (need < this.delay - (this.max ? 30 : 10)) this.delay -= Math.min(this.delay - need, dt * (!this.max ? 0.3 : this.delay - need < 1000 ? 0.02 : this.ears.length ? 0.1 : 0.25));
     const clock = serverNow() - this.delay;
     const step = 1000 / ((this.info && this.info.fps) || 60);
     // Decoded a little ahead; decoders only hold a few pictures.
     const ahead = Math.min(150, step * 6);
     // This PC cannot decode as fast as the pictures come: the same rule as
     // for a slow connection.
-    if (this.store.length && this.store[0].at < clock - MAX_BEHIND) {
+    if (this.store.length && this.store[0].at < clock - (this.max || LIVE_JUMP)) {
       let k = this.store.length - 1;
       while (k > 0 && !(this.store[k].flags & KEY)) k--;
-      if (k > 0) { this.store.splice(0, k); this.dropDecoders(); post({ t: 'slowdecode', uid: this.uid, kind: this.kind }); }
+      if (k > 0) { this.store.splice(0, k); this.dropDecoders(); if (this.max) post({ t: 'slowdecode', uid: this.uid, kind: this.kind, max: this.max }); }
     }
     const busy = () => this.decs.reduce((n, d) => n + (d && d.state === 'configured' ? d.decodeQueueSize : 0), 0) >= 12;
     while (this.store.length && this.store[0].at <= clock + ahead && this.pics.length < 10 && !busy()) {
@@ -510,9 +565,12 @@ class Show {
   }
   show(f) {
     this.st.shown++; this.shownAt = now();
-    this.size = [f.displayWidth, f.displayHeight];
+    const rot = (this.info && this.info.rot) || 0;
+    if (rot && CAN_TURN && !f.rotation) { const g = new VideoFrame(f, { rotation: rot }); f.close(); f = g; }
+    const turn = CAN_TURN ? 0 : rot; // left for the page to do
+    this.size = turn % 180 ? [f.displayHeight, f.displayWidth] : [f.displayWidth, f.displayHeight];
     this.st.delay = serverNow() - f.timestamp / 1000;
-    if (!direct) return post({ t: 'pic', uid: this.uid, kind: this.kind, frame: f }, [f]);
+    if (!direct) return post({ t: 'pic', uid: this.uid, kind: this.kind, turn, frame: f }, [f]);
     if (!this.writer) return f.close();
     this.writer.write(f).catch(() => { try { f.close(); } catch { /* taken over */ } });
   }
@@ -562,7 +620,8 @@ setInterval(() => {
   const t = now(), secs = (t - lastStats) / 1000; lastStats = t;
   const sending = {}, showing = {};
   for (const c of casts.values()) {
-    sending[c.kind] = { w: c.w, h: c.h, fps: c.st.frames / secs, fresh: c.st.fresh / secs, bps: c.st.bytes * 8 / secs, want: c.fps, lanes: c.lanes, codec: c.pick && c.pick.cfg.codec, hw: c.pick && c.pick.cfg.hardwareAcceleration, lag: c.st.lag };
+    const side = c.rot % 180 !== 0;
+    sending[c.kind] = { w: side ? c.h : c.w, h: side ? c.w : c.h, worse: c.worse, fps: c.st.frames / secs, fresh: c.st.fresh / secs, bps: c.st.bytes * 8 / secs, want: c.fps, lanes: c.lanes, codec: c.pick && c.pick.cfg.codec, hw: c.pick && c.pick.cfg.hardwareAcceleration, lag: c.st.lag };
     c.st = { frames: 0, bytes: 0, fresh: 0 };
   }
   for (const [k, s] of shows) {
@@ -575,7 +634,8 @@ setInterval(() => {
 
 self.onmessage = (e) => {
   const m = e.data;
-  if (m.t === 'open') { url = m.url; key = m.key; direct = m.direct; voice = !!m.voice; connect(); }
+  if (m.t === 'open') { url = m.url; key = m.key; direct = m.direct && CAN_TURN; voice = !!m.voice; connect(); }
+  else if (m.t === 'late') late = m.ms;
   else if (m.t === 'to') { to = m.users; tell({ t: 'to', users: to }); }
   else if (m.t === 'send') {
     const old = casts.get(m.kind);
