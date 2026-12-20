@@ -169,11 +169,12 @@ async fn run(socket: WebSocket, app: Arc<App>, addr: SocketAddr) {
     let uid = user.id;
 
     let (tx, mut rx) = mpsc::channel::<Arc<str>>(512);
+    let media = util::rand_hex(16);
     let conn = app.next_conn.fetch_add(1, Ordering::Relaxed);
     let first = {
         let mut c = app.conns.lock().unwrap();
         let first = !c.values().any(|x| x.user == uid);
-        c.insert(conn, Conn { user: uid, session: session.clone(), tx });
+        c.insert(conn, Conn { user: uid, session: session.clone(), tx, media: media.clone() });
         first
     };
     // A password change between the token check and the insert above
@@ -188,7 +189,7 @@ async fn run(socket: WebSocket, app: Arc<App>, addr: SocketAddr) {
     if first {
         app.send_all(&json!({ "t": "presence", "user": uid, "online": true }));
     }
-    let hello = tokio::task::block_in_place(|| ready(&app, &user, addr));
+    let hello = tokio::task::block_in_place(|| ready(&app, &user, addr, &media));
     app.send_conn(conn, &hello);
 
     // Writer: ends when the connection is removed from `conns` (which drops
@@ -264,7 +265,7 @@ fn turn_for(app: &App, addr: SocketAddr, uid: u64) -> Option<Value> {
     Some(json!({ "urls": url, "username": username, "credential": credential }))
 }
 
-fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
+fn ready(app: &App, me: &User, addr: SocketAddr, media: &str) -> Value {
     let users: Vec<Value> = app.users.read().unwrap().values().map(App::public_user).collect();
     let channels: Vec<_> = app.channels.read().unwrap().iter().filter(|c| App::can_see(me, c)).cloned().collect();
     let mut last = HashMap::new();
@@ -282,6 +283,7 @@ fn ready(app: &App, me: &User, addr: SocketAddr) -> Value {
         "voice": app.voice_list_for(me.id),
         "ice": app.cfg.ice,
         "turn": turn_for(app, addr, me.id),
+        "media": media,
         "max_upload_mb": app.cfg.max_upload_mb,
         "https_port": if app.https_on { app.cfg.https_port } else { None },
         "port": app.cfg.port,

@@ -13,7 +13,7 @@
 //! copies to its own local web port, so the chat server itself is unchanged.
 
 use crate::store::Res;
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointId, SecretKey};
 
 /// The part of an invite code that identifies a host: its public key.
@@ -46,7 +46,18 @@ pub fn parse_code(input: &str) -> Option<EndpointId> {
 }
 
 fn builder() -> iroh::endpoint::Builder {
-    let b = Endpoint::builder(presets::N0);
+    let mut quic = QuicTransportConfig::builder()
+        // One stream can carry a lot of video, so more of it may be on its
+        // way at once than the library allows by itself; all streams of one
+        // member together get no more than that either.
+        .stream_receive_window(VarInt::from_u32(16 << 20))
+        .receive_window(VarInt::from_u32(24 << 20))
+        .send_window(24 << 20);
+    // See pace.rs. MA_CUBIC=1 goes back to the library's default.
+    if std::env::var_os("MA_CUBIC").is_none() {
+        quic = quic.congestion_controller_factory(std::sync::Arc::new(crate::pace::PaceConfig::default()));
+    }
+    let b = Endpoint::builder(presets::N0).transport_config(quic.build());
     // For testing: MA_RELAY_ONLY=1 turns direct connections off, so all
     // data takes the relay path that the hardest networks fall back to.
     if std::env::var_os("MA_RELAY_ONLY").is_some() {

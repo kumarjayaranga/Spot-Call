@@ -3,6 +3,8 @@
 
 mod api;
 pub mod internet;
+mod media;
+mod pace;
 pub mod store;
 mod turn;
 mod tls;
@@ -58,6 +60,8 @@ pub struct Conn {
     /// the other devices' sockets.
     pub session: String,
     pub tx: mpsc::Sender<Arc<str>>,
+    /// Opens this connection's media connection (see media.rs).
+    pub media: String,
 }
 
 /// Uploads not yet in a message, per person: at most this much, so nobody
@@ -87,6 +91,8 @@ pub struct App {
     pub name: RwLock<String>,
     pub conns: Mutex<HashMap<u64, Conn>>,
     pub voice: Mutex<HashMap<u64, Voice>>,
+    /// Media connections, by the main connection they belong to.
+    pub media: Mutex<HashMap<u64, Arc<media::Peer>>>,
     /// People muted for everyone by an admin ("server mute"). Kept in
     /// memory until they are unmuted or the server restarts, also while
     /// they are out of voice. Voice travels directly between the clients,
@@ -243,6 +249,7 @@ impl App {
     }
 
     pub fn broadcast_voice(&self) {
+        media::tidy(self);
         let entries = self.voice_entries();
         let hidden = self.private_audiences();
         let mut conns = self.conns.lock().unwrap();
@@ -437,6 +444,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         name: RwLock::new(name),
         conns: Mutex::new(HashMap::new()),
         voice: Mutex::new(HashMap::new()),
+        media: Mutex::new(HashMap::new()),
         smuted: Mutex::new(HashSet::new()),
         next_conn: AtomicU64::new(1),
         https_on: tls.is_some(),

@@ -22,8 +22,9 @@ the host's PC.
   and evens out loud and quiet speech. See [Voice settings](#voice-settings).
 - **A volume for each person**, from 0 to 300%, and **Mute for me**.
   Admins can also mute someone for everyone.
-- **Camera up to 4K at 60 FPS and screen sharing with Source quality**
-  or fixed presets up to 4K at 120 FPS.
+- **Camera up to 4K at 60 FPS and screen sharing up to 4K at 120 FPS**,
+  sent at exactly the size and frame rate you choose. A slow connection
+  adds delay instead of lowering the quality.
 - **Updates from inside the program**, on request or automatically.
 - **A settings window** with sections for your account, voice, video,
   screen share, notifications, appearance, updates and about.
@@ -117,15 +118,16 @@ makes an outgoing connection instead. Spot uses the open-source
 Untick **Friends can join over the internet** before hosting to keep the
 server on your own network only.
 
-**Voice over the internet:** voice audio, camera video and screen
-sharing go directly between members (WebRTC) when their routers allow
-it, using a public STUN server to find a path. When they do not, the call
-goes through a relay built into the host's Spot, for everyone who joined
-with the invite code. You can add servers of your own with `--ice`.
+**Voice over the internet:** voice goes directly between members
+(WebRTC) when their routers allow it, using a public STUN server to find
+a path. When they do not, it goes through a relay built into the host's
+Spot, for everyone who joined with the invite code. You can add servers
+of your own with `--ice`. Camera and screen sharing always go through the
+host, see [Video and screen share quality](#video-and-screen-share-quality).
 
 **Hide my IP in calls:** in a direct call, the people you talk to can see
 your IP address. Turn on **Settings → Voice → Hide my IP in calls** to
-send your calls only through the host's relay. Spot then never falls back
+send your voice only through the host's relay. Spot then never falls back
 to a direct connection.
 
 - It hides your address from the other members, not from the host. The
@@ -133,13 +135,7 @@ to a direct connection.
 - It is off at first, and set for each server separately.
 - It needs the invite code, on both sides: someone who joined by address
   on the same Wi-Fi cannot use it, and cannot hear a person who does.
-- Calls can lag more, and use more of the host's upload.
-
-Video uses far more upload than voice: your camera and screen are sent
-to each person in the call separately, so with four others a 720p camera
-needs about 10 Mbit/s of upload. Lower the quality in Settings if the
-picture stutters. Video follows the same direct connections as voice, so
-it works where voice works.
+- Voice can lag more, and uses more of the host's upload.
 
 ## Voice settings
 
@@ -180,37 +176,37 @@ remembers who is muted until it is restarted.
 
 ## Video and screen share quality
 
-To share at the original size and frame rate, choose **Settings → Screen
-share → Resolution → Source quality** before you start sharing. You can
-also use the **Video quality** menu during a call. If you started with a
-fixed preset, stop and share again to lift the original capture limits.
+Everyone in the call gets exactly the resolution and frame rate you
+choose, always equally sharp, on a good or a bad connection:
 
-**Source quality** asks the browser for the full screen or window at its
-highest available frame rate. Spot disables the manual FPS selector and
-removes its fixed frame-rate limit. Choosing a fixed resolution again
-restores your previous FPS choice. Each viewer gets a separate stream.
-Source quality allows more upload per viewer for detailed or fast-moving
-content, with a bitrate ceiling that scales with the capture up to 200 Mbit/s.
+- Your PC encodes each picture once, with a fixed sharpness, and uses as
+  much bandwidth as that takes. A still screen needs next to nothing, a
+  fast game at 1440p tens of Mbit/s, 4K at 60 FPS up to about 100.
+- Nothing is dropped when the network is slow. The picture arrives later
+  instead, and the tile shows how far behind it is once that is more than
+  a second. Voice stays live.
+- Someone more than 10 seconds behind jumps forward to the present, and
+  both of you get a note. Then the connection is too slow for the chosen
+  quality, and a lower setting fits better.
 
-Your screen tile shows the capture size and measured FPS when available.
-On a viewer's screen tile, the numbers show the video decoded on that device.
-Turn on **Settings → Video → Show call stats** to compare the streams you
-send to different viewers. Still content can produce fewer frames.
-WebRTC compresses the video, and the capture device, encoder, network and
-viewer can all limit the result. Source quality cannot guarantee a
-pixel-perfect copy or identical FPS.
+You send your picture once, to the host, and the host passes it on to
+every viewer. So the host needs the fastest upload: the bandwidth of the
+picture times the number of people on other networks who watch. Only
+people with the call view open get the picture.
 
-For fixed presets, choose resolution and frame rate separately.
+When two PCs cannot connect directly and everything takes a public relay
+(about 100 KB/s in our test), there is far too little room for sharp video.
 
 | | Resolution | Frame rate |
 | --- | --- | --- |
 | Camera | 360p, 480p, 720p, 1080p, 1440p, 4K | 15, 30, 60 FPS |
 | Screen share | 720p, 1080p, 1440p, 4K | 15, 30, 60, 120 FPS |
 
-The fixed presets allow about 2.5 Mbit/s for a
-720p camera at 30 FPS, 4 Mbit/s for a 1080p screen at 30 FPS, 12 Mbit/s
-for 1440p at 60 FPS and up to 40 Mbit/s for 4K at 120 FPS, for each
-person in the call.
+Spot never enlarges a picture: a 1080p screen is sent as 1080p with 4K
+chosen, and a camera that cannot reach the chosen setting sends its best.
+**Source quality** sends the full screen or window at its own frame rate.
+Turn on **Settings → Video → Show call stats** to see the size, frames per
+second, bandwidth and delay on every tile.
 
 Lower settings apply during a share. If you raise the settings above
 the original capture limits, Spot prompts you to stop and share again.
@@ -268,12 +264,14 @@ spot-server [--port 7777] [--https-port 7443 | --no-https] [--data ./data]
 
 ## Known limits
 
-- 4K and 120 FPS are requests, not promises. How much is really captured
-  and sent depends on the web view, the graphics card's video encoder,
-  the screen and the upload; we have not measured 4K at 120 FPS end to
-  end. Many cameras give 30 FPS at most at their highest resolution.
-- Every picture is sent to each person separately, so a 4K screen share
-  to four people can need more than 100 Mbit/s of upload.
+- The graphics card must be able to encode what you choose. If it is too
+  slow, pictures are left out and Spot tells you. 4K at 60 FPS worked on a
+  2025 laptop (Radeon 860M) in our test; 4K at 120 FPS did not. Many
+  cameras give 30 FPS at most at their highest resolution.
+- Video runs about 0.2 seconds behind voice on a good connection, and up
+  to 10 seconds on a bad one.
+- Camera and screen sharing need the Spot program or a current browser
+  (tested with Edge).
 - A running screen share cannot go above the resolution and frame rate
   it was started with. Stop sharing and share again after raising them.
 - Strong noise cancellation can cut very quiet speech when the room is
@@ -340,8 +338,8 @@ If the project folder path is very long, Windows builds can fail with
 
 The interface is plain HTML, CSS and JavaScript in `web/` and is built
 into the program. `spot-server --web web` serves it from disk while you
-edit. With Node.js installed, run `node --test tests/screen-share.test.cjs`
-to check the screen sharing logic.
+edit. With Node.js installed, run `node --test "tests/*.test.cjs"`
+to check the camera and screen sharing logic.
 
 ## Licence
 

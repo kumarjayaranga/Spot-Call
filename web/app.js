@@ -97,7 +97,7 @@ const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
   voiceQ: 'standard', nc: 'strong', enhance: true, ec: true, agc: true,
   cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
-  screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true, onlyVideo: false, hideIp: false,
+  screenRes: '1080', screenFps: 30, screenAudio: true, onlyVideo: false, hideIp: false,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
 (() => {
@@ -116,60 +116,34 @@ const prefs = Object.assign({
   delete prefs.ns; delete prefs.camQ; delete prefs.screenQ;
 })();
 
-// Fixed presets have a per-viewer bitrate budget. Source follows the capture.
 const VOICE_Q = { low: ['Low (24 kbps)', 24000], standard: ['Standard (64 kbps)', 64000], high: ['High (128 kbps)', 128000], best: ['Best (256 kbps)', 256000] };
 const NC_MODES = [['off', 'Off'], ['standard', 'Standard'], ['strong', 'Strong (AI, RNNoise)']];
-// br: megabits per second at 30 frames a second.
+// Size and frame rate are kept on any connection; there is no bit rate to
+// choose, because every picture gets as many bits as it needs.
 const CAM_RES = {
-  360: { label: '360p', w: 640, h: 360, br: 0.6 },
-  480: { label: '480p', w: 854, h: 480, br: 1 },
-  720: { label: '720p (HD)', w: 1280, h: 720, br: 2.5 },
-  1080: { label: '1080p (Full HD)', w: 1920, h: 1080, br: 4.5 },
-  1440: { label: '1440p (2K)', w: 2560, h: 1440, br: 9 },
-  2160: { label: '4K', w: 3840, h: 2160, br: 16 },
+  360: { label: '360p', w: 640, h: 360 },
+  480: { label: '480p', w: 854, h: 480 },
+  720: { label: '720p (HD)', w: 1280, h: 720 },
+  1080: { label: '1080p (Full HD)', w: 1920, h: 1080 },
+  1440: { label: '1440p (2K)', w: 2560, h: 1440 },
+  2160: { label: '4K', w: 3840, h: 2160 },
 };
 const SCREEN_RES = {
-  720: { label: '720p', w: 1280, h: 720, br: 2 },
-  1080: { label: '1080p (Full HD)', w: 1920, h: 1080, br: 4 },
-  1440: { label: '1440p (2K)', w: 2560, h: 1440, br: 7.5 },
-  2160: { label: '4K', w: 3840, h: 2160, br: 16 },
+  720: { label: '720p', w: 1280, h: 720 },
+  1080: { label: '1080p (Full HD)', w: 1920, h: 1080 },
+  1440: { label: '1440p (2K)', w: 2560, h: 1440 },
+  2160: { label: '4K', w: 3840, h: 2160 },
   source: { label: 'Source quality' },
 };
 const CAM_FPS = [15, 30, 60];
 const SCREEN_FPS = [15, 30, 60, 120];
-// More frames need more bits, but less than in proportion: neighbouring frames are alike.
-const FPS_FACTOR = { 15: 0.6, 30: 1, 60: 1.6, 120: 2.5 };
-const MAX_VIDEO_BR = 40e6;
 // An ideal, never a minimum or maximum. The picker runs before we can query
 // the selected monitor. Some browsers echo the ideal as the track setting.
 const SOURCE_FPS_HINT = 480;
-const bitrate = (res, fps) => Math.min(MAX_VIDEO_BR, Math.round(res.br * (FPS_FACTOR[fps] || 1) * 1e6));
 const pickFps = (list, v, d) => (list.includes(Number(v)) ? Number(v) : d);
-// The bit rate for what a running track really delivers, when that is less
-// than the chosen setting: a 1080p screen set to "4K, 120 FPS" must not be
-// allowed a 4K bit rate. `cap` is what a screen share was started with.
-// Only the bit rate follows the track; the chosen size and frame rate stay
-// what is asked for.
-function liveBitrate(table, r, fps, track, cap) {
-  let st = {};
-  try { if (track && track.readyState === 'live' && track.getSettings) st = track.getSettings() || {}; } catch { /* keep the chosen values */ }
-  let row = r;
-  if (st.width > 0 && st.height > 0) {
-    const px = st.width * st.height;
-    const rows = Object.values(table).filter((x) => x.w).sort((a, b) => a.w - b.w);
-    const fit = rows.find((x) => px <= x.w * x.h * 1.1) || rows[rows.length - 1];
-    if (fit.br < row.br) row = fit;
-  }
-  let real = fps;
-  if (st.frameRate > 0) real = Math.min(real, st.frameRate);
-  if (cap && cap.fps) real = Math.min(real, cap.fps);
-  const steps = Object.keys(FPS_FACTOR).map(Number);
-  const step = steps.find((x) => Math.round(real) <= x) || steps[steps.length - 1];
-  return bitrate(row, Math.min(fps, step));
-}
 function camQ() {
   const r = CAM_RES[prefs.camRes] || CAM_RES[720], fps = pickFps(CAM_FPS, prefs.camFps, 30);
-  return { w: r.w, h: r.h, fps, br: liveBitrate(CAM_RES, r, fps, V.cam, null) };
+  return { w: r.w, h: r.h, fps };
 }
 function sourceRate(track) {
   // After applyConstraints(), settings can still show the previous preset.
@@ -177,24 +151,12 @@ function sourceRate(track) {
   const rate = track?.getCapabilities?.()?.frameRate?.max;
   return rate > 0 ? rate : SOURCE_FPS_HINT;
 }
-function sourceBitrate(track) {
-  // Unsetting maxBitrate can leave Chromium's encoder at 2.5 Mbps even for
-  // 1080p60. Allow 0.16 bits/pixel/frame with room for busy, detailed scenes.
-  // This is a ceiling per peer, not a minimum or a request to pad the stream.
-  const { width, height, frameRate } = track?.getSettings?.() || {};
-  const rate = sourceRate(track);
-  // Budget for fast motion if the browser only echoes our hint. The budget
-  // estimate never becomes a frame-rate constraint.
-  const fps = rate !== SOURCE_FPS_HINT ? rate : Math.max(120, frameRate && frameRate !== SOURCE_FPS_HINT ? frameRate : 0);
-  const pixels = width && height ? width * height : 1920 * 1080;
-  return Math.max(8e6, Math.min(200e6, Math.round(pixels * fps * 0.16)));
-}
 function screenQ() {
   // Keep the user's last fixed FPS for when they switch back to a preset.
-  if (prefs.screenRes === 'source') return { source: true, w: 0, h: 0, fps: null, br: sourceBitrate(V.screen) };
+  if (prefs.screenRes === 'source') return { source: true, w: 0, h: 0, fps: null };
   const r = SCREEN_RES[prefs.screenRes] || SCREEN_RES[1080];
   const fps = pickFps(SCREEN_FPS, prefs.screenFps, 30);
-  return { w: r.w, h: r.h, fps, br: liveBitrate(SCREEN_RES, r, fps, V.screen, V.screenCap) };
+  return { w: r.w, h: r.h, fps };
 }
 // A running screen share keeps the size and frame rate it was started with:
 // the browser can only make the picture smaller or drop frames afterwards.
@@ -209,7 +171,7 @@ function screenNeedsRestart() {
   return fps > cap.fps || bigger;
 }
 const SHARE_AGAIN = 'Stop sharing and share again to lift the original capture limits.';
-const SOURCE_NOTE = 'Source quality requests the original size and frame rate. Encoding and each viewer’s connection can reduce quality.';
+const SOURCE_NOTE = 'Everyone gets exactly this size and frame rate. On a slow connection the picture arrives later; it does not get worse.';
 function paintScreenQuality(fpsRow, now, again) {
   const select = fpsRow.querySelector('select');
   const source = prefs.screenRes === 'source';
@@ -224,8 +186,9 @@ function paintScreenQuality(fpsRow, now, again) {
   const st = V.screen?.getSettings?.();
   now.hidden = !(st && st.width);
   if (!now.hidden) {
-    const fps = V.screenCap?.captureFps;
-    now.textContent = 'Capturing ' + st.width + ' × ' + st.height + (fps == null ? '' : ' · ' + Math.round(fps) + ' FPS');
+    const q = screenQ(), out = hub.stats?.sending[2];
+    now.textContent = 'Sending ' + st.width + ' × ' + st.height + (out ? ' · ' + Math.round(out.fps) + ' FPS' : '')
+      + (q.w && st.width < q.w && st.height < q.h ? '. That is the full size of what you share.' : '');
   }
   again.hidden = !screenNeedsRestart();
 }
@@ -548,7 +511,7 @@ const ON = {
     S.online = new Set(m.online);
     S.channels = m.channels; S.last = {};
     for (const [k, v] of Object.entries(m.last)) S.last[k] = v;
-    S.voice = m.voice; S.ice = m.ice || []; S.turn = m.turn || null;
+    S.voice = m.voice; S.ice = m.ice || []; S.turn = m.turn || null; S.media = m.media;
     S.maxUpload = m.max_upload_mb; S.httpsPort = m.https_port; S.port = m.port; S.lanIp = m.lan_ip; S.invite = m.invite;
     S.read = LS.get('read.' + S.me, {});
     S.msgs.clear(); S.mentionRe = null;
@@ -661,6 +624,7 @@ const ON = {
         for (const uid of now) if (!before.has(uid) && uid !== S.me) beep(true);
       }
     }
+    hubTidy();
     renderChannels(); renderVoiceDock(); renderStage();
   },
   voice_joined(m) {
@@ -668,6 +632,7 @@ const ON = {
     // microphone is gone, so leave again instead of half joining.
     if (!V.stream) { send({ t: 'voice_leave' }); return; }
     V.joining = false; V.channel = m.channel;
+    hubOpen();
     applyVoiceState();
     selfMeter();
     // The sound engine started only after the microphone chain was skipped
@@ -1810,7 +1775,7 @@ function settingsDialog(section) {
 
   // ---- Voice ----
   function voice(pane) {
-    const hideRow = switchRow('Hide my IP in calls', 'Other people in a call cannot see your IP address: your voice and video go through the host instead of straight to them. Changing this during a call reconnects you and stops your camera and screen share.', 'hideIp', () => {
+    const hideRow = switchRow('Hide my IP in calls', 'Other people in a call cannot see your IP address: your voice goes through the host instead of straight to them, as camera and screen always do. Changing this during a call reconnects you and stops your camera and screen share.', 'hideIp', () => {
       // Open connections already gave the address away or use the old path: start over.
       const id = V.channel;
       if (id) { voiceLeave(); voiceJoin(id); }
@@ -1832,7 +1797,7 @@ function settingsDialog(section) {
         pickRow('Voice quality', 'Higher quality needs more upload for each person in the call.', 'voiceQ', Object.entries(VOICE_Q).map(([k, v]) => [k, v[0]]), tuneAll)),
       card('Privacy',
         hideRow,
-        note((S.turn ? '' : NO_RELAY + ' ') + 'This setting is for this server only. The host can still see your IP address, and the host\'s own address is not hidden from people who join. Calls can lag more and look less sharp, and use more of the host\'s upload.')));
+        note((S.turn ? '' : NO_RELAY + ' ') + 'This setting is for this server only. The host can still see your IP address, and the host\'s own address is not hidden from people who join. Voice can lag more, and uses more of the host\'s upload.')));
   }
 
   // ---- Video ----
@@ -1843,9 +1808,9 @@ function settingsDialog(section) {
       card('Quality',
         pickRow('Resolution', 'How sharp your picture is.', 'camRes', Object.entries(CAM_RES).map(([k, v]) => [k, v.label]), applyCamQuality),
         pickRow('Frame rate', 'How smooth your picture moves.', 'camFps', CAM_FPS.map((f) => [f, f + ' FPS']), applyCamQuality, true),
-        note('Your video is sent to each person in the call separately, so higher quality needs a faster upload. A camera that cannot reach the chosen setting sends its best.')),
+        note('Everyone gets exactly this size and frame rate. On a slow connection the picture arrives later; it does not get worse. You send it once, and the host passes it on to each person, so the host needs the fastest upload. A camera that cannot reach the chosen setting sends its best.')),
       card('Call stats',
-        switchRow('Show call stats', 'Shows on each tile in a call: picture size, frames per second, data rate, lag, packet loss, jitter, and whether the connection is direct or through a relay.', 'stats', statsLoop)));
+        switchRow('Show call stats', 'Shows on each tile in a call: picture size, frames per second, data rate and delay, and for voice its lag, packet loss, jitter and whether it goes direct or through a relay.', 'stats', statsLoop)));
   }
 
   // ---- Screen share ----
@@ -1862,9 +1827,8 @@ function settingsDialog(section) {
       card('Quality',
         pickRow('Resolution', 'Choose Source quality to capture the full screen or window at its own frame rate.', 'screenRes', Object.entries(SCREEN_RES).map(([k, v]) => [k, v.label]), changed),
         fpsRow,
-        pickRow('Optimise for', 'What to keep when the connection gets tight.', 'screenHint', [['detail', 'Text and detail'], ['motion', 'Smooth motion']], applyScreenQuality),
         now, again,
-        note('Each viewer needs a separate stream. Encoding, upload speed and the viewer’s connection can reduce the quality they receive.')),
+        note('Everyone gets exactly this size and frame rate. On a slow connection the picture arrives later; it does not get worse. You send it once, and the host passes it on to each viewer, so the host needs the fastest upload.')),
       card('Sound',
         switchRow('Share computer sound', 'Lets the others hear what your PC plays. Used the next time you start sharing.', 'screenAudio')));
   }
@@ -2353,7 +2317,7 @@ function micRefresh(reopen) {
     const old = V.chain, oldStream = V.stream;
     V.stream = stream; V.chain = chain; V.sent = chain.track;
     watchMic();
-    setSlot(0, V.sent);
+    sendMic(V.sent);
     selfMeter();
     applyLocal();
     if (old) old.stop();
@@ -2482,17 +2446,19 @@ function applyEar(uid, ear) {
   const vol = silent ? 0 : (screen ? mine.svol : mine.vol) / 100;
   const web = !!ear.gain && ctxLive(V.ctx);
   if (ear.gain) ear.gain.gain.value = web ? vol : 0;
+  if (!ear.el) return; // a screen's sound, see hubSound
   ear.el.muted = web || silent;
   ear.el.volume = Math.min(1, vol);
 }
 function applyHearing() {
-  for (const [uid, p] of V.peers) for (const key of ['audio', 'sound']) if (p[key]) applyEar(uid, p[key]);
+  for (const [uid, p] of V.peers) if (p.audio) applyEar(uid, p.audio);
+  for (const [uid, ear] of hub.ears) applyEar(uid, ear);
 }
 
 function closePeer(uid, p) {
   try { p.pc.close(); } catch { /* already closed */ }
-  dropEar(uid, p, 'audio'); dropEar(uid, p, 'sound');
-  p.camStream = p.screenStream = null;
+  dropEar(uid, p, 'audio');
+  hubDrop(uid + '|cam'); hubDrop(uid + '|screen');
   dropMeter(uid);
   V.peers.delete(uid); V.speaking.delete(uid);
   // Also when the call view is hidden, so no video keeps a stream alive.
@@ -2503,6 +2469,7 @@ function voiceTeardown() {
   V.gen++;
   closePop(); closeQuality();
   for (const [uid, p] of [...V.peers]) closePeer(uid, p);
+  hubClose();
   for (const t of [V.cam, V.screen, V.screenAudio]) if (t) t.stop();
   if (V.chain) V.chain.stop();
   stopStream(V.stream);
@@ -2558,38 +2525,16 @@ function serverMute(uid, muted) {
   if (!send({ t: 'voice_mute', user: uid, muted: !!muted })) toast('Not connected.', true);
 }
 
-// ---- media slots ----
-// Every connection has the same four transceivers in a fixed order, so
-// camera and screen can be turned on and off with replaceTrack, without
-// a new offer/answer. The slot is the transceiver's index.
-const SLOT_KIND = ['audio', 'video', 'video', 'audio']; // mic, camera, screen, screen sound
-function localTrack(slot) {
-  if (slot === 0) return V.sent || null; // the processed microphone, see buildMic
-  return [null, V.cam, V.screen, V.screenAudio][slot] || null;
-}
-
-// Puts a local track (or nothing) on one slot for everyone in the call.
-function setSlot(slot, track) {
-  for (const [uid, p] of V.peers) {
-    const tr = p.pc.getTransceivers()[slot];
-    if (!tr) continue; // not negotiated yet; the answer picks up the current track
-    tr.sender.replaceTrack(track).then(() => tunePeer(p), () => {
-      if (slot === 2 && track && track === V.screen && V.peers.get(uid) === p) {
-        toast('Could not send your screen to ' + uname(uid) + '.', true);
-      }
-    });
+// ---- voice connections ----
+// Every connection has one sound track each way: the processed microphone
+// (see buildMic). It is swapped with replaceTrack, without a new offer.
+function sendMic(track) {
+  for (const p of V.peers.values()) {
+    const tr = p.pc.getTransceivers()[0];
+    if (tr) tr.sender.replaceTrack(track).then(() => tunePeer(p), () => {}); // else the answer picks it up
   }
 }
-
-// Most bits per second (and frames) each slot may send, from Settings.
-function sendLimits(slot) {
-  if (slot === 0) return { br: (VOICE_Q[prefs.voiceQ] || VOICE_Q.standard)[1] };
-  if (slot === 1) return { br: camQ().br, fps: camQ().fps };
-  if (slot === 2) return screenQ();
-  return { br: 128000 }; // screen sound: music needs more than speech
-}
-
-// Applies the quality limits to one connection. Calls are chained per
+// Applies the voice quality to one connection. Calls are chained per
 // connection, because overlapping setParameters calls reject each other.
 function tunePeer(p) {
   p.tuning = (p.tuning || Promise.resolve()).then(() => tuneNow(p)).catch(() => {});
@@ -2597,68 +2542,171 @@ function tunePeer(p) {
 function tuneAll() { for (const p of V.peers.values()) tunePeer(p); }
 async function tuneNow(p) {
   if (!p.pc.currentRemoteDescription || p.pc.signalingState === 'closed') return;
-  const trs = p.pc.getTransceivers();
-  for (let slot = 0; slot < 4 && slot < trs.length; slot++) {
-    const s = trs[slot].sender, lim = sendLimits(slot);
-    const fill = (prm) => {
-      for (const e of prm.encodings) {
-        e.maxBitrate = lim.br;
-        if (lim.source) {
-          // A transceiver is reused across shares. Remove the old preset's FPS.
-          delete e.maxFramerate;
-          e.scaleResolutionDownBy = 1;
-        } else if (lim.fps) e.maxFramerate = lim.fps;
-      }
-      return prm;
-    };
-    try {
-      const prm = s.getParameters();
-      if (!prm.encodings || !prm.encodings.length) continue;
-      fill(prm);
-      if (slot === 2) prm.degradationPreference = prefs.screenHint === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
-      try { await s.setParameters(prm); } catch (ex) {
-        // Some versions refuse degradationPreference; keep the bitrate anyway.
-        if (slot !== 2) throw ex;
-        const again = s.getParameters();
-        delete again.degradationPreference;
-        await s.setParameters(fill(again));
-      }
-      if (slot === 2) {
-        p.screenTuneFailed = false;
-        p.screenBitrate = lim.br;
-      }
-    } catch {
-      if (slot === 2 && V.screen && !p.screenTuneFailed && p.pc.signalingState !== 'closed') {
-        p.screenTuneFailed = true;
-        toast('A viewer’s connection could not apply your screen quality setting.', true);
-      }
-    }
+  const tr = p.pc.getTransceivers()[0];
+  const prm = tr && tr.sender.getParameters();
+  if (!prm || !prm.encodings || !prm.encodings.length) return;
+  for (const e of prm.encodings) e.maxBitrate = (VOICE_Q[prefs.voiceQ] || VOICE_Q.standard)[1];
+  await tr.sender.setParameters(prm);
+}
+
+// ---- camera and screen: the media connection ----
+// Voice goes straight between the people in a call. Camera, screen and the
+// screen's sound go through the host instead, over a connection that loses
+// nothing, so that they keep their size, frame rate and sharpness on any
+// network; a slow one adds delay (see media-worker.js and src/media.rs).
+const HUB_OLD = 'This browser cannot show or send camera and screen sharing. Use the Spot program, Chrome or Edge.';
+const hub = { w: null, shows: new Map(), ears: new Map(), stats: null, notes: new Map() };
+const hubWorks = () => !!(window.Worker && window.VideoEncoder && window.VideoDecoder);
+function hubOpen() {
+  hubClose();
+  if (!hubWorks() || !S.media) return;
+  const w = hub.w = new Worker('media-worker.js');
+  w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); };
+  w.postMessage({ t: 'open', key: S.media, direct: !!window.MediaStreamTrackGenerator,
+    url: (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media' });
+  hubSend(1, V.cam); hubSend(2, V.screen); hubSendSound(V.screenAudio);
+  hubView();
+}
+function hubClose() {
+  if (hub.w) hub.w.postMessage({ t: 'close' });
+  hub.w = hub.stats = null;
+  for (const k of [...hub.shows.keys()]) hubDrop(k);
+  hub.notes.clear();
+}
+// With the call view closed, nobody looks: only sound is fetched.
+function hubView() { if (hub.w) hub.w.postMessage({ t: 'view', on: V.stage }); }
+// A note that must not come back every few seconds.
+function hubNote(key, text, bad) {
+  const t = Date.now();
+  if (t - (hub.notes.get(key) || 0) < 45000) return;
+  hub.notes.set(key, t);
+  toast(text, bad, { ms: 7000 });
+}
+const hubFps = (kind) => (kind === 1 ? camQ().fps : screenQ().fps || 0); // 0: every picture the source gives
+function hubSend(kind, track) {
+  if (!hub.w) return;
+  if (hub['stop' + kind]) { hub['stop' + kind](); hub['stop' + kind] = null; }
+  if (!track) return hub.w.postMessage({ t: 'unsend', kind });
+  const w = hub.w;
+  if (window.MediaStreamTrackProcessor) {
+    const { readable } = new MediaStreamTrackProcessor({ track, maxBufferSize: 3 });
+    return w.postMessage({ t: 'send', kind, fps: hubFps(kind), readable }, [readable]);
   }
+  // Other browsers: take the pictures from a hidden player.
+  w.postMessage({ t: 'send', kind, fps: hubFps(kind) });
+  const el = h('video', { muted: true, playsInline: true });
+  el.muted = true; el.srcObject = new MediaStream([track]);
+  let on = true;
+  const next = () => {
+    if (!on || hub.w !== w) return;
+    if (el.videoWidth) { const frame = new VideoFrame(el, { timestamp: Math.round(performance.now() * 1000) }); w.postMessage({ t: 'frame', kind, frame }, [frame]); }
+    el.requestVideoFrameCallback(next);
+  };
+  el.play().then(() => el.requestVideoFrameCallback(next)).catch(() => {});
+  hub['stop' + kind] = () => { on = false; el.srcObject = null; };
+}
+function hubSendSound(track) {
+  if (!hub.w) return;
+  if (!track || !window.MediaStreamTrackProcessor || !window.AudioEncoder) return hub.w.postMessage({ t: 'unsendsound' });
+  const { readable } = new MediaStreamTrackProcessor({ track });
+  hub.w.postMessage({ t: 'sendsound', readable }, [readable]);
+}
+function hubMessage(m) {
+  const k = m.uid + '|' + (m.kind === 1 ? 'cam' : 'screen');
+  if (m.t === 'show') {
+    hubDrop(k, true);
+    if (window.MediaStreamTrackGenerator) {
+      const gen = new MediaStreamTrackGenerator({ kind: 'video' });
+      hub.shows.set(k, { stream: new MediaStream([gen]) });
+      hub.w.postMessage({ t: 'out', k, writable: gen.writable }, [gen.writable]);
+    } else {
+      const c = document.createElement('canvas');
+      const draw = c.getContext('2d', { alpha: false, desynchronized: true });
+      hub.shows.set(k, { c, draw, stream: c.captureStream() });
+    }
+    renderStage();
+  } else if (m.t === 'pic') {
+    const s = hub.shows.get(k), f = m.frame;
+    if (s && s.c) {
+      if (s.c.width !== f.displayWidth || s.c.height !== f.displayHeight) { s.c.width = f.displayWidth; s.c.height = f.displayHeight; }
+      s.draw.drawImage(f, 0, 0);
+    }
+    f.close();
+  } else if (m.t === 'sound') hubSound(m);
+  else if (m.t === 'stats') { hub.stats = m; if (needsStats()) statsTick(); }
+  else if (m.t === 'skipped') {
+    hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was 10 seconds behind and jumped forward to live.', true);
+  } else if (m.t === 'viewerslow') {
+    hubNote('slow' + m.user, uname(m.user) + '’s connection is too slow for the quality you send. Their picture jumps forward every time it is 10 seconds behind. A lower setting would fit.', true);
+  } else if (m.t === 'sendskipped') {
+    hubNote('send', 'Your upload is too slow for the quality you chose. The others are 10 seconds behind, so it jumped forward to live. A lower setting would fit.', true);
+  } else if (m.t === 'tooslow') {
+    hubNote('cpu' + m.kind, 'This PC cannot encode your ' + (m.kind === 1 ? 'camera' : 'screen') + ' at the size and frame rate you chose, so some pictures are left out. A lower setting would fit.', true);
+  } else if (m.t === 'noencoder') {
+    hubNote('enc' + m.kind, 'This PC cannot encode video of that size. Choose a lower resolution.', true);
+  }
+}
+function hubDrop(k, quiet) {
+  const s = hub.shows.get(k);
+  if (s) { for (const t of s.stream.getTracks()) t.stop(); hub.shows.delete(k); }
+  if (hub.w && !quiet) hub.w.postMessage({ t: 'unshow', k });
+  if (!quiet && k.endsWith('|screen')) {
+    const uid = Number(k.split('|')[0]), ear = hub.ears.get(uid);
+    if (ear) { try { ear.gain.disconnect(); } catch { /* already gone */ } hub.ears.delete(uid); }
+  }
+}
+// Forgets pictures of people who left or turned theirs off.
+function hubTidy() {
+  for (const k of [...hub.shows.keys()]) {
+    const [uid, what] = k.split('|'), v = vstate(Number(uid));
+    if (!v || v.channel !== V.channel || !(what === 'cam' ? v.video : v.screen)) hubDrop(k);
+  }
+  if (V.channel && !hubWorks() && S.voice.some((v) => v.channel === V.channel && v.user !== S.me && (v.video || v.screen))) hubNote('old', HUB_OLD, true);
+}
+const hubStream = (uid, what) => { const s = hub.shows.get(uid + '|' + what); return s ? s.stream : null; };
+// A screen's sound arrives in small pieces, each with the moment it belongs
+// to the picture. They are played end to end, a hair faster or slower to
+// stay with the picture, and moved only when they are clearly off.
+function hubSound(m) {
+  const ctx = V.ctx;
+  if (!ctx || !V.bus || ctx.state !== 'running') return;
+  let ear = hub.ears.get(m.uid);
+  if (!ear) {
+    ear = { key: 'sound', el: null, gain: ctx.createGain(), next: 0, rate: 1 };
+    ear.gain.connect(V.bus);
+    hub.ears.set(m.uid, ear);
+    applyEar(m.uid, ear);
+  }
+  const at = ctx.currentTime + (m.at - performance.timeOrigin - performance.now()) / 1000;
+  const off = at - ear.next;
+  if (Math.abs(off) > 0.08) ear.next = at;
+  if (ear.next < ctx.currentTime) { ear.next = 0; return; }
+  const buf = ctx.createBuffer(m.ch.length, m.ch[0].length, m.rate);
+  m.ch.forEach((x, i) => buf.copyToChannel(x, i));
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  // Left alone while it is close: each change of speed is a tiny click.
+  if (Math.abs(off) > 0.08 || Math.abs(off) < 0.004) ear.rate = 1;
+  else if (Math.abs(off) > 0.02) ear.rate = Math.max(0.9, Math.min(1.15, 1 - off * 2));
+  src.playbackRate.value = ear.rate;
+  src.connect(ear.gain);
+  src.start(ear.next);
+  ear.next += buf.duration / src.playbackRate.value;
 }
 
 function peer(uid, initiator) {
   let p = V.peers.get(uid);
   if (p) return p;
-  // max-bundle: all four slots share one connection, so only one set of
-  // network candidates is gathered and signalled (fewer server messages).
   const pc = new RTCPeerConnection(rtcConfig());
-  p = { pc, audio: null, sound: null, camStream: null, screenStream: null, queue: [], remote: false, tuning: null };
+  p = { pc, audio: null, queue: [], remote: false, tuning: null };
   V.peers.set(uid, p);
   if (initiator) {
-    // The stream label lets earlier Spot versions (which read e.streams[0]) still hear us.
-    SLOT_KIND.forEach((kind, slot) => pc.addTransceiver(localTrack(slot) || kind, { direction: 'sendrecv', streams: V.stream ? [V.stream] : [] }));
+    pc.addTransceiver(V.sent || 'audio', { direction: 'sendrecv', streams: V.stream ? [V.stream] : [] });
   }
   pc.onicecandidate = (e) => { if (e.candidate) send({ t: 'signal', to: uid, data: { ice: e.candidate } }); };
   pc.ontrack = (e) => {
     if (V.peers.get(uid) !== p) return;
-    const slot = pc.getTransceivers().indexOf(e.transceiver);
-    const stream = new MediaStream([e.track]);
-    if (slot === 0 || slot === 3) {
-      // Mic and screen sound each get their own volume control, see hear().
-      hear(uid, p, slot === 0 ? 'audio' : 'sound', stream);
-    } else if (slot === 1) p.camStream = stream;
-    else if (slot === 2) p.screenStream = stream;
-    renderStage();
+    hear(uid, p, 'audio', new MediaStream([e.track]));
   };
   pc.onconnectionstatechange = () => {
     if (V.peers.get(uid) !== p) return;
@@ -2677,34 +2725,6 @@ function peer(uid, initiator) {
   return p;
 }
 
-// Browsers start sending video at about 300 kbps and only slowly find out
-// how much more the network takes, so a picture starts tiny and blurry for
-// many seconds. This asks for a quicker start; on a slow network the
-// browser still comes down within a second or two. The value is read from
-// the other side's description, so each side sets it on what it receives.
-const START_KBPS = 1500;
-const VIDEO_CODECS = /^(VP8|VP9|H264|H265|AV1)\//i;
-function fastStart(desc) {
-  if (!desc || typeof desc.sdp !== 'string' || desc.sdp.includes('x-google-start-bitrate')) return desc;
-  const nl = desc.sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = desc.sdp.split(nl);
-  const pts = new Set();
-  for (const l of lines) {
-    const m = /^a=rtpmap:(\d+) (\S+)/.exec(l);
-    if (m && VIDEO_CODECS.test(m[2])) pts.add(m[1]);
-  }
-  if (!pts.size) return desc;
-  const hasFmtp = new Set(lines.map((l) => (/^a=fmtp:(\d+) /.exec(l) || [])[1]).filter(Boolean));
-  const out = [];
-  for (const l of lines) {
-    const f = /^a=fmtp:(\d+) /.exec(l);
-    out.push(f && pts.has(f[1]) ? l + ';x-google-start-bitrate=' + START_KBPS : l);
-    const r = /^a=rtpmap:(\d+) /.exec(l);
-    if (r && pts.has(r[1]) && !hasFmtp.has(r[1])) out.push('a=fmtp:' + r[1] + ' x-google-start-bitrate=' + START_KBPS);
-  }
-  return { type: desc.type, sdp: out.join(nl) };
-}
-
 async function onSignal(m) {
   if (!V.channel || !V.stream) return;
   const d = m.data || {};
@@ -2718,15 +2738,15 @@ async function onSignal(m) {
   const p = peer(m.from, false);
   try {
     if (d.sdp) {
-      await p.pc.setRemoteDescription(fastStart(d.sdp));
+      await p.pc.setRemoteDescription(d.sdp);
       p.remote = true;
       for (const c of p.queue.splice(0)) await p.pc.addIceCandidate(c).catch(() => {});
       if (d.sdp.type === 'offer') {
-        // The offer made the transceivers; send on all of them with whatever we have now.
-        await Promise.all(p.pc.getTransceivers().map((tr, slot) => {
+        // The offer made the transceiver; send on it with whatever we have now.
+        await Promise.all(p.pc.getTransceivers().map((tr, i) => {
           tr.direction = 'sendrecv';
           if (V.stream && tr.sender.setStreams) tr.sender.setStreams(V.stream);
-          return tr.sender.replaceTrack(slot < 4 ? localTrack(slot) : null).catch(() => {});
+          return tr.sender.replaceTrack(i === 0 ? V.sent || null : null).catch(() => {});
         }));
         await p.pc.setLocalDescription(await p.pc.createAnswer());
         send({ t: 'signal', to: m.from, data: { sdp: p.pc.localDescription } });
@@ -2804,7 +2824,7 @@ async function camStart() {
   const old = V.cam;
   V.cam = track; V.camStream = new MediaStream([track]);
   track.onended = () => { if (V.cam === track) camStop(); }; // unplugged
-  setSlot(1, track);
+  hubSend(1, track);
   if (old) old.stop();
   applyVoiceState();
   if (V.onDevices) V.onDevices(); // camera names are readable now
@@ -2816,17 +2836,18 @@ function camStop() {
   if (!V.cam) return renderCallControls();
   V.cam.stop();
   V.cam = V.camStream = null;
-  setSlot(1, null);
+  hubSend(1, null);
   applyVoiceState();
 }
 // camWant, not V.cam: a click while the camera is still opening cancels it.
-function camToggle() { if (V.camWant) camStop(); else camStart(); }
+function camToggle() { if (!hubWorks()) return toast(HUB_OLD, true); if (V.camWant) camStop(); else camStart(); }
 
 // Must run straight from a click: browsers only open the picker for a user gesture.
 function screenToggle() {
   if (V.screen) return screenStop();
   if (!V.channel || V.screenBusy) return;
   const md = navigator.mediaDevices;
+  if (!hubWorks()) return toast(HUB_OLD, true);
   if (!md || !md.getDisplayMedia) return toast('Screen sharing is not available here.', true);
   V.screenBusy = true;
   const gen = V.gen;
@@ -2851,7 +2872,6 @@ function screenToggle() {
         toast('Computer sound is only shared from a tab or window here.');
       }
     }
-    vt.contentHint = prefs.screenHint === 'motion' ? 'motion' : 'detail';
     if (at) at.contentHint = 'music';
     V.screen = vt; V.screenAudio = at; V.screenStream = new MediaStream([vt]);
     // What this share was started with; it cannot go above that later (see screenNeedsRestart).
@@ -2860,7 +2880,7 @@ function screenToggle() {
       small: !!asked.w && got.width > 0 && got.height > 0 && got.width < asked.w && got.height < asked.h };
     // Stopped from the browser's or system's own "Stop sharing" control.
     vt.onended = () => { if (V.screen === vt) screenStop(); };
-    setSlot(2, vt); setSlot(3, at);
+    hubSend(2, vt); hubSendSound(at);
     const current = screenQ();
     if (current.source || asked.w !== current.w || asked.fps !== current.fps) applyScreenQuality();
     applyVoiceState();
@@ -2874,25 +2894,21 @@ function screenStop() {
   if (!V.screen) return;
   for (const t of [V.screen, V.screenAudio]) if (t) t.stop();
   V.screen = V.screenAudio = V.screenStream = V.screenCap = null;
-  setSlot(2, null); setSlot(3, null);
+  hubSend(2, null); hubSendSound(null);
   applyVoiceState();
 }
 
 // ---- live setting changes ----
 function applyCamQuality() {
-  tuneAll();
-  // Tuned again after: the bit rate follows the size the camera really gives.
-  if (V.cam) V.cam.applyConstraints(camConstraints(false)).catch(() => {}).then(tuneAll);
+  if (!V.cam) return;
+  if (hub.w) hub.w.postMessage({ t: 'fps', kind: 1, fps: hubFps(1) });
+  V.cam.applyConstraints(camConstraints(false)).catch(() => {});
 }
 function applyScreenQuality() {
-  tuneAll();
   const track = V.screen;
   if (!track) return;
-  track.contentHint = prefs.screenHint === 'motion' ? 'motion' : 'detail';
-  // Tuned again after: the bit rate follows the size really captured.
-  track.applyConstraints(screenConstraints(track)).then(() => {
-    if (track === V.screen) tuneAll();
-  }, () => {
+  if (hub.w) hub.w.postMessage({ t: 'fps', kind: 2, fps: hubFps(2) });
+  track.applyConstraints(screenConstraints(track)).catch(() => {
     if (track === V.screen) toast('The capture device could not apply the new quality. Stop sharing and share again.', true);
   });
   // Lower settings apply at once; higher ones than the share was started with need a new share.
@@ -2940,7 +2956,6 @@ function toggleQuality(btn) {
     h('h4', null, icon('screen', 15), 'Screen share'),
     pick('Resolution', 'screenRes', Object.entries(SCREEN_RES).map(([k, v]) => [k, v.label]), screenChanged),
     fpsRow,
-    pick('Optimise for', 'screenHint', [['detail', 'Text and detail'], ['motion', 'Smooth motion']], screenChanged),
     now, again,
     h('p', { class: 'q-note' }, SOURCE_NOTE));
   const layer = $('#layer');
@@ -2978,6 +2993,7 @@ function setStage(on) {
   on = !!(on && V.channel);
   if (!on) closeQuality();
   V.stage = on;
+  hubView();
   $('#call').hidden = !on;
   $('#chat').hidden = on;
 }
@@ -3024,7 +3040,7 @@ function tile(k, uid, f) {
     const av = h('div', { class: 'tile-av' });
     const label = h('div', { class: 'tile-label' });
     const quality = screen && h('span', { class: 'screen-quality', hidden: true,
-      title: mine ? 'Local capture' : 'Video decoded on this device' });
+      title: mine ? 'What you send' : 'What is shown here' });
     const stats = h('div', { class: 'tile-stats', hidden: true, 'aria-hidden': 'true' });
     el.append(video, av, label, stats);
     if (screen) {
@@ -3039,9 +3055,8 @@ function tile(k, uid, f) {
     t = { el, video, av, label, quality, stats, key: '' };
     V.tiles.set(k, t);
   }
-  const p = V.peers.get(uid);
-  const stream = screen ? (mine ? V.screenStream : p && p.screenStream)
-    : f.video ? (mine ? V.camStream : p && p.camStream) : null;
+  const stream = screen ? (mine ? V.screenStream : hubStream(uid, 'screen'))
+    : f.video ? (mine ? V.camStream : hubStream(uid, 'cam')) : null;
   if (t.video.srcObject !== (stream || null)) {
     if (t.quality) t.quality.hidden = true;
     t.video.srcObject = stream || null;
@@ -3115,13 +3130,11 @@ function renderStage() {
 
 // ---- call stats -----------------------------------------------------------------
 // With "Show call stats" on, each tile shows what really goes over the
-// network, once a second: picture size and frames per second, data rate,
-// lag (round trip), packet loss, jitter, and whether the connection is
-// direct or goes through a relay. Read from the browser's WebRTC stats.
-// Slots: 0 microphone, 1 camera, 2 screen video, 3 screen sound.
+// network, once a second. Camera and screen are counted where they are
+// sent and shown (media-worker.js), voice by the browser's WebRTC stats.
 const ST = { timer: null, prev: new Map(), busy: false };
 function needsStats() {
-  return !!V.channel && (prefs.stats || !!V.screen || (V.stage && S.voice.some((v) => v.channel === V.channel && v.screen)));
+  return !!V.channel && (prefs.stats || (V.stage && S.voice.some((v) => v.channel === V.channel && v.screen)));
 }
 function statsLoop() {
   const on = needsStats();
@@ -3138,39 +3151,24 @@ function perSec(key, value, ts) {
   if (!old || ts <= old.ts || value < old.value) return null;
   return (value - old.value) / ((ts - old.ts) / 1000);
 }
+// The voice connection with one person.
 async function peerStats(uid, p) {
-  const slotOf = new Map();
-  p.pc.getTransceivers().forEach((tr, i) => { if (tr.mid != null) slotOf.set(String(tr.mid), i); });
   const r = await p.pc.getStats();
-  const out = { in: {}, out: {}, rtt: null, relay: null, remoteLoss: {} };
+  const out = { in: {}, out: {}, rtt: null, relay: null, remote: {} };
   let pairId = null;
   r.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId; });
   r.forEach((s) => {
-    const slot = slotOf.get(String(s.mid));
-    if (s.type === 'inbound-rtp' && slot != null) {
-      const decoded = s.framesDecoded == null ? null : perSec(uid + '|in' + slot + '|fps', s.framesDecoded, s.timestamp);
-      out.in[slot] = { w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond ?? decoded,
-        bps: perSec(uid + '|in' + slot + '|b', (s.bytesReceived || 0) * 8, s.timestamp),
-        lost: perSec(uid + '|in' + slot + '|l', s.packetsLost || 0, s.timestamp),
-        got: perSec(uid + '|in' + slot + '|r', s.packetsReceived || 0, s.timestamp),
-        jitter: s.jitter };
-    } else if (s.type === 'outbound-rtp' && slot != null) {
-      if (slot === 2) {
-        const src = r.get(s.mediaSourceId);
-        if (src && V.screen && src.trackIdentifier === V.screen.id) out.captureFps = src.framesPerSecond;
-      }
-      out.out[slot] = { w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond,
-        bps: perSec(uid + '|out' + slot + '|b', (s.bytesSent || 0) * 8, s.timestamp),
-        why: s.qualityLimitationReason, target: s.targetBitrate,
-        cap: slot === 1 || slot === 2 ? sendLimits(slot).br : null };
+    if (s.type === 'inbound-rtp') {
+      out.in = { bps: perSec(uid + '|in|b', (s.bytesReceived || 0) * 8, s.timestamp),
+        lost: perSec(uid + '|in|l', s.packetsLost || 0, s.timestamp),
+        got: perSec(uid + '|in|r', s.packetsReceived || 0, s.timestamp), jitter: s.jitter };
+    } else if (s.type === 'outbound-rtp') {
+      out.out = { bps: perSec(uid + '|out|b', (s.bytesSent || 0) * 8, s.timestamp) };
     } else if (s.type === 'remote-inbound-rtp') {
-      const sl = [...r.values()].find((o) => o.id === s.localId);
-      const k = sl ? slotOf.get(String(sl.mid)) : null;
-      if (k != null) out.remoteLoss[k] = { loss: s.fractionLost, jitter: s.jitter };
+      out.remote = { loss: s.fractionLost, jitter: s.jitter };
     } else if (s.type === 'candidate-pair' && (s.id === pairId || (!pairId && s.nominated && s.state === 'succeeded'))) {
       if (s.currentRoundTripTime != null) out.rtt = s.currentRoundTripTime;
-      const local = [...r.values()].find((o) => o.id === s.localCandidateId);
-      const remote = [...r.values()].find((o) => o.id === s.remoteCandidateId);
+      const local = r.get(s.localCandidateId), remote = r.get(s.remoteCandidateId);
       out.relay = !!((local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay'));
     }
   });
@@ -3178,22 +3176,26 @@ async function peerStats(uid, p) {
 }
 const grade = (v, good, okay) => (v == null ? '' : v <= good ? 'ok' : v <= okay ? 'warn' : 'bad');
 const mbps = (b) => (b == null ? '–' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' Mbps' : Math.round(b / 1e3) + ' kbps');
+const secsText = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(1) + ' s' : Math.round(ms) + ' ms');
 function pictureText(video) {
   if (!video?.w || !video.h) return '';
-  return video.w + '×' + video.h + (video.fps == null ? '' : ' · ' + Math.round(video.fps) + ' fps');
+  return video.w + '×' + video.h + (video.fps == null ? '' : ' · ' + Math.round(video.fps) + ' fps')
+    + (video.delay > 1000 ? ' · ' + secsText(video.delay) + ' behind' : '');
 }
 function statsLines(v) {
   const span = (text, cls) => h('span', { class: cls || '' }, text);
-  const lines = [];
-  if (v.viewers) {
-    for (const [uid, stream] of v.viewers) lines.push([span(pictureText(stream) || 'Waiting'), ' → ', span(uname(uid))]);
-  } else if (v.w) lines.push([span(v.w + '×' + v.h), ' · ', span((v.fps != null ? Math.round(v.fps) : '–') + ' fps', grade(v.want ? v.want - (v.fps || 0) : null, 3, 12))]);
-  lines.push([span(mbps(v.bps)), ' · ', span(v.rtt != null ? Math.round(v.rtt * 1000) + ' ms' : '– ms', grade(v.rtt != null ? v.rtt * 1000 : null, 100, 250))]);
-  lines.push([span('loss ' + (v.loss != null ? v.loss.toFixed(1) + '%' : '–'), grade(v.loss, 1, 5)), ' · ',
-    span('jitter ' + (v.jitter != null ? Math.round(v.jitter * 1000) + ' ms' : '–'), grade(v.jitter != null ? v.jitter * 1000 : null, 30, 60)),
-    ' · ', span(v.relay == null ? '…' : v.relay ? 'relay' : 'direct', v.relay ? 'warn' : 'ok')]);
-  // What the browser says is holding your picture back.
-  if (v.why) lines.push([span('held back by ' + (v.why === 'cpu' ? 'this PC\'s processor' : v.why === 'bandwidth' ? 'upload speed' : v.why), 'warn')]);
+  const lines = [], pic = v.picture;
+  if (pic && pic.w) {
+    lines.push([span(pic.w + '×' + pic.h), ' · ', span(Math.round(pic.fps) + ' fps', grade(pic.want ? pic.want - pic.fps : null, 2, 8))]);
+    lines.push([span(mbps(pic.bps)), ...(pic.delay == null ? [] : [' · ', span(secsText(pic.delay) + ' delay', grade(pic.delay, 600, 2500))])]);
+  }
+  const a = v.voice;
+  if (a) {
+    lines.push([span('voice ' + mbps(a.bps)), ' · ', span(a.rtt != null ? Math.round(a.rtt * 1000) + ' ms' : '– ms', grade(a.rtt != null ? a.rtt * 1000 : null, 100, 250))]);
+    lines.push([span('loss ' + (a.loss != null ? a.loss.toFixed(1) + '%' : '–'), grade(a.loss, 1, 5)), ' · ',
+      span('jitter ' + (a.jitter != null ? Math.round(a.jitter * 1000) + ' ms' : '–'), grade(a.jitter != null ? a.jitter * 1000 : null, 30, 60)),
+      ' · ', span(a.relay == null ? '…' : a.relay ? 'relay' : 'direct', a.relay ? 'warn' : 'ok')]);
+  }
   return lines.map((parts) => h('div', null, ...parts));
 }
 async function statsTick() {
@@ -3201,72 +3203,42 @@ async function statsTick() {
   if (ST.busy) return;
   ST.busy = true;
   try {
-    // Window resizes and a temporary size reported just after applyConstraints
-    // can change the budget without a resize event on the preview video.
-    if (V.screen && prefs.screenRes === 'source') {
-      const br = sourceBitrate(V.screen);
-      for (const p of V.peers.values()) {
-        if (p.screenBitrate && p.screenBitrate !== br && !p.screenTuneFailed) tunePeer(p);
-      }
+    const all = new Map(), video = hub.stats || { sending: {}, showing: {} };
+    if (prefs.stats) {
+      await Promise.all([...V.peers].map(async ([uid, p]) => {
+        try {
+          const sample = await peerStats(uid, p);
+          if (V.peers.get(uid) === p) all.set(uid, sample);
+        } catch { /* closed meanwhile */ }
+      }));
+      if (!needsStats()) return;
     }
-    const all = new Map();
-    // With detailed stats off, only sample visible shares and one peer for
-    // the local capture rate. The source track is shared by all senders.
-    const peers = [...V.peers].filter(([uid], i) => prefs.stats || (V.screen && i === 0) || (V.stage && V.tiles.has('s' + uid)));
-    const cap = V.screenCap;
-    await Promise.all(peers.map(async ([uid, p]) => {
-      try {
-        const sample = await peerStats(uid, p);
-        if (V.peers.get(uid) === p) all.set(uid, sample);
-      } catch { /* closed meanwhile */ }
-    }));
-    if (!needsStats() || cap !== V.screenCap) return;
-    if (cap) cap.captureFps = [...all.values()].find((s) => s.captureFps != null)?.captureFps;
     const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+    const some = (xs) => xs.filter((x) => x != null);
     for (const [k, t] of V.tiles) {
       const uid = Number(k.slice(1)), screen = k[0] === 's', mine = uid === S.me;
-      const vslot = screen ? 2 : 1, aslot = screen ? 3 : 0;
-      const showVideo = !t.video.hidden;
+      const picture = t.video.hidden ? null
+        : mine ? video.sending[screen ? 2 : 1] : video.showing[uid + (screen ? '|screen' : '|cam')];
       if (screen) {
-        const st = mine && V.screen?.getSettings?.();
-        const measured = st ? { w: st.width, h: st.height, fps: cap?.captureFps } : all.get(uid)?.in[2];
-        const text = showVideo && pictureText(measured);
+        const text = pictureText(picture);
         t.quality.hidden = !text;
-        if (text) t.quality.textContent = (mine ? 'Capture ' : '') + text;
+        if (text) t.quality.textContent = (mine ? 'Sending ' : '') + text;
       }
       if (!prefs.stats) continue;
-      let v = null;
-      if (!mine) {
+      let voice = null;
+      if (!screen && !mine) {
         const s = all.get(uid);
-        if (s) {
-          const vin = showVideo ? s.in[vslot] : null, ain = s.in[aslot] || {};
-          const main = vin || ain;
-          const lossOf = (x) => (x && x.lost != null && x.got != null && x.lost + x.got > 0 ? (100 * x.lost) / (x.lost + x.got) : null);
-          v = { w: vin && vin.w, h: vin && vin.h, fps: vin && vin.fps,
-            bps: (vin ? vin.bps || 0 : 0) + (ain.bps || 0), rtt: s.rtt, loss: lossOf(main), jitter: main.jitter, relay: s.relay };
-        }
-      } else if (all.size) {
+        if (s) voice = { bps: s.in.bps, rtt: s.rtt, loss: s.in.lost != null && s.in.lost + s.in.got > 0 ? 100 * s.in.lost / (s.in.lost + s.in.got) : null, jitter: s.in.jitter, relay: s.relay };
+      } else if (!screen && all.size) {
         // Your own tile: what you send, added up over everyone in the call.
         const outs = [...all.values()];
-        const vo = showVideo ? outs.map((s) => s.out[vslot]).filter(Boolean) : [];
-        const ao = outs.map((s) => s.out[aslot]).filter(Boolean);
-        const rl = outs.map((s) => s.remoteLoss[showVideo ? vslot : aslot]).filter(Boolean);
-        const best = vo.reduce((a, b) => ((b.fps || 0) > (a.fps || 0) ? b : a), vo[0] || null);
-        // The browser also says "bandwidth" when the picture is only at
-        // Spot's own quality limit; that is not the network holding it back.
-        const whys = vo.filter((x) => x.why === 'cpu' || (x.why === 'bandwidth' && x.target > 0 && x.cap > 0 && x.target < x.cap * 0.85)).map((x) => x.why);
-        v = { w: best && best.w, h: best && best.h, fps: best && best.fps,
-          why: whys.includes('cpu') ? 'cpu' : whys[0] || null,
-          viewers: screen && peers.length > 1 ? peers.map(([id]) => [id, all.get(id)?.out[vslot]]) : null,
-          want: showVideo ? (screen ? screenQ().fps : prefs.camFps) : null,
-          bps: [...vo, ...ao].reduce((a, b) => a + (b.bps || 0), 0),
-          rtt: avg(outs.map((s) => s.rtt).filter((x) => x != null)),
-          loss: avg(rl.map((x) => x.loss).filter((x) => x != null).map((x) => x * 100)),
-          jitter: avg(rl.map((x) => x.jitter).filter((x) => x != null)),
+        voice = { bps: outs.reduce((a, s) => a + (s.out.bps || 0), 0), rtt: avg(some(outs.map((s) => s.rtt))),
+          loss: avg(some(outs.map((s) => s.remote.loss)).map((x) => x * 100)), jitter: avg(some(outs.map((s) => s.remote.jitter))),
           relay: outs.some((s) => s.relay === true) ? true : outs.every((s) => s.relay === false) ? false : null };
       }
-      t.stats.hidden = !v;
-      if (v) t.stats.replaceChildren(...statsLines(v));
+      const lines = statsLines({ picture, voice });
+      t.stats.hidden = !lines.length;
+      if (lines.length) t.stats.replaceChildren(...lines);
     }
   } finally { ST.busy = false; }
 }

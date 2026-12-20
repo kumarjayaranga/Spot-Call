@@ -10,7 +10,7 @@ const app = fs.readFileSync(require.resolve('../web/app.js'), 'utf8');
 function client() {
   const boot = app.lastIndexOf('\nwire();');
   assert.ok(boot > 0);
-  const api = 'S, V, prefs, screenConstraints, screenNeedsRestart, screenQ, camQ, tuneNow, statsTick, rtcConfig';
+  const api = 'S, V, prefs, screenConstraints, screenNeedsRestart, screenQ, camQ, statsTick, rtcConfig, hub';
   return vm.runInNewContext(app.slice(0, boot) + '\nreturn {' + api + '};\n})();', {
     window: {}, location: { host: '127.0.0.1:7777' }, setInterval() {},
   });
@@ -38,48 +38,9 @@ test('Source requests native pixels and the selected surface rate, independent o
     V.screen = display(3440, 1440, fps);
     assert.equal(screenConstraints(V.screen).frameRate.ideal, fps);
     assert.equal(screenQ().fps, null);
-    assert.ok(screenQ().br > 40e6);
   }
   assert.equal(prefs.screenFps, 15);
-  assert.equal(camQ().br, 2.5e6);
-});
-
-test('Source budgets scale with capture and stay bounded on very large screens', () => {
-  const { prefs, V, screenQ } = client();
-  prefs.screenRes = 'source';
-  V.screen = display(1920, 1080, 60);
-  const hd = screenQ().br;
-  assert.ok(hd > 6.4e6);
-  V.screen = display(3840, 2160, 60);
-  assert.equal(screenQ().br, 4 * hd);
-  V.screen = display(7680, 4320, 240);
-  assert.equal(screenQ().br, 200e6);
-});
-
-test('a reused sender loses its preset limit even on fallback and restores it on switching back', async () => {
-  const { prefs, V, tuneNow } = client();
-  V.screen = display(1920, 1080, 60);
-  const encodings = [{}, {}, { maxFramerate: 15, maxBitrate: 1200000, scaleResolutionDownBy: 2 }, {}];
-  const trs = encodings.map((_, i) => ({ sender: {
-    getParameters: () => ({ encodings: [{ ...encodings[i] }] }),
-    async setParameters(p) {
-      if (p.degradationPreference) throw new Error('Preference unavailable');
-      encodings[i] = p.encodings[0];
-    },
-  } }));
-  const p = { pc: { currentRemoteDescription: {}, getTransceivers: () => trs } };
-  prefs.screenFps = 15;
-  prefs.screenRes = 'source';
-  await tuneNow(p);
-  assert.equal('maxFramerate' in encodings[2], false);
-  assert.equal(encodings[2].scaleResolutionDownBy, 1);
-  assert.ok(encodings[2].maxBitrate > 6.4e6);
-  assert.equal(encodings[1].maxFramerate, 30);
-  assert.equal(encodings[3].maxBitrate, 128000);
-  prefs.screenRes = '720';
-  await tuneNow(p);
-  assert.equal(encodings[2].maxFramerate, 15);
-  assert.equal(encodings[2].maxBitrate, 1200000);
+  assert.equal(camQ().fps, 30);
 });
 
 test('selecting Source on a capped share prompts for a new capture', () => {
@@ -95,53 +56,6 @@ test('selecting Source on a capped share prompts for a new capture', () => {
   assert.equal(screenNeedsRestart(), false);
 });
 
-test('a temporary size after switching presets does not pin the bitrate of the restored screen', async () => {
-  const { V, prefs, screenQ, tuneNow, statsTick } = client();
-  V.channel = 7;
-  V.screenCap = { source: true };
-  prefs.screenRes = 'source';
-  V.screen = display(800, 600, 60);
-  const trs = [0, 1, 2, 3].map(() => ({ sender: {
-    getParameters: () => ({ encodings: [{}] }),
-    async setParameters(p) { this.bitrate = p.encodings[0].maxBitrate; },
-  } }));
-  const peer = { pc: { currentRemoteDescription: {}, getTransceivers: () => trs, getStats: async () => new Map() } };
-  V.peers.set(2, peer);
-  await tuneNow(peer);
-  const first = trs[2].sender.bitrate;
-  V.screen.getSettings = () => ({ width: 1920, height: 1080, frameRate: 60 });
-  await statsTick();
-  await peer.tuning;
-  assert.ok(trs[2].sender.bitrate > first);
-  assert.equal(trs[2].sender.bitrate, screenQ().br);
-  const last = peer.tuning;
-  await statsTick();
-  assert.equal(peer.tuning, last, 'an unchanged capture should not reconfigure the sender');
-});
-
-test('screen labels show measured local and decoded FPS even with detailed stats off', async () => {
-  const { V, S, prefs, statsTick } = client();
-  S.me = 1;
-  V.stage = true;
-  V.channel = 7;
-  V.screen = display(2560, 1440, 480);
-  V.screenCap = { source: true };
-  prefs.screenRes = 'source';
-  const samples = new Map([
-    ['src', { type: 'media-source', trackIdentifier: V.screen.id, framesPerSecond: 58 }],
-    ['out', { type: 'outbound-rtp', mid: '2', mediaSourceId: 'src', framesPerSecond: 56 }],
-    ['in', { type: 'inbound-rtp', mid: '2', frameWidth: 1280, frameHeight: 720, framesPerSecond: 24 }],
-  ]);
-  V.peers.set(2, { pc: { getTransceivers: () => [{}, {}, { mid: '2' }], getStats: async () => samples } });
-  for (const key of ['s1', 's2']) V.tiles.set(key, { video: { hidden: false }, quality: {} });
-  await statsTick();
-  assert.equal(V.tiles.get('s1').quality.textContent, 'Capture 2560×1440 · 58 fps');
-  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 24 fps');
-  samples.get('in').framesPerSecond = 0;
-  await statsTick();
-  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 0 fps');
-});
-
 test('Hide my IP uses only the relay, and never falls back without one', () => {
   const { S, prefs, rtcConfig } = client();
   S.ice = ['stun:stun.example:3478'];
@@ -154,4 +68,21 @@ test('Hide my IP uses only the relay, and never falls back without one', () => {
   S.turn = null;
   assert.equal(rtcConfig().iceTransportPolicy, 'relay');
   assert.equal(rtcConfig().iceServers.length, 0);
+});
+
+test('screen labels show what is really sent and shown, with the delay once it is long', async () => {
+  const { V, S, hub, statsTick } = client();
+  S.me = 1; V.stage = true; V.channel = 7;
+  S.voice = [{ user: 2, channel: 7, screen: true }];
+  hub.stats = {
+    sending: { 2: { w: 2560, h: 1440, fps: 59.9, want: 60 } },
+    showing: { '2|screen': { w: 1280, h: 720, fps: 30.1, want: 30, delay: 240 } },
+  };
+  for (const key of ['s1', 's2']) V.tiles.set(key, { video: { hidden: false }, quality: {} });
+  await statsTick();
+  assert.equal(V.tiles.get('s1').quality.textContent, 'Sending 2560×1440 · 60 fps');
+  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 30 fps');
+  hub.stats.showing['2|screen'].delay = 3210;
+  await statsTick();
+  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 30 fps · 3.2 s behind');
 });

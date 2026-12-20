@@ -2345,6 +2345,7 @@ dependencies = [
  "hmac",
  "iroh",
  "md-5",
+ "noq-proto",
  "rcgen",
  "redb",
  "reqwest",

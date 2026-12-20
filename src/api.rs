@@ -2,7 +2,7 @@
 //! Everything else (messages, channels, voice signalling) goes over /ws.
 
 use crate::store::{FileMeta, Role, User};
-use crate::{util, ws, App, VERSION};
+use crate::{media, util, ws, App, VERSION};
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -24,6 +24,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("style.css", "text/css; charset=utf-8", include_bytes!("../web/style.css")),
     ("icon.png", "image/png", include_bytes!("../assets/icon.png")),
     ("wordmark.png", "image/png", include_bytes!("../assets/wordmark.png")),
+    ("media-worker.js", "text/javascript; charset=utf-8", include_bytes!("../web/media-worker.js")),
     // Noise cancellation, run in the page (see THIRD_PARTY_NOTICES.md).
     ("gate-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/gate-worklet.js")),
     ("rnnoise-worklet.js", "text/javascript; charset=utf-8", include_bytes!("../web/rnnoise-worklet.js")),
@@ -58,6 +59,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/avatar", post(set_avatar).layer(DefaultBodyLimit::max(AVATAR_MAX)))
         .route("/avatars/:file", get(avatar_file))
         .route("/files/:id/:name", get(file))
+        .route("/media-worker.js", get(|State(app): S| async move { asset(&app, "media-worker.js") }))
+        .route("/media", get(media::handler))
         .route("/ws", get(ws::handler))
         .with_state(app)
 }
