@@ -97,7 +97,7 @@ const prefs = Object.assign({
   calm: false, notify: false, mic: '', members: true,
   voiceQ: 'standard', nc: 'strong', enhance: true, ec: true, agc: true,
   cam: '', camRes: '720', camFps: 30, stats: false, hearSelf: true,
-  screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true, onlyVideo: false,
+  screenRes: '1080', screenFps: 30, screenHint: 'detail', screenAudio: true, onlyVideo: false, hideIp: false,
 }, savedPrefs);
 // Settings saved by earlier versions: one "quality" choice held both size and speed.
 (() => {
@@ -421,6 +421,15 @@ function iceServers() {
   if (S.turn) list.push({ urls: S.turn.urls.replace('{page}', location.host), username: S.turn.username, credential: S.turn.credential });
   return list;
 }
+// With "Hide my IP in calls" on, only the host's relay is used. No other path
+// is even looked for, so there is no address to send, and no falling back to a
+// direct connection: without a relay the call does not connect.
+function rtcConfig() {
+  const c = { iceServers: iceServers(), bundlePolicy: 'max-bundle' };
+  if (prefs.hideIp) { c.iceTransportPolicy = 'relay'; c.iceServers = c.iceServers.filter((s) => s.credential); }
+  return c;
+}
+const NO_RELAY = 'Your IP address can only be hidden when you join with the invite code.';
 
 // ---- sign in ----------------------------------------------------------------
 let authMode = 'login';
@@ -1801,6 +1810,13 @@ function settingsDialog(section) {
 
   // ---- Voice ----
   function voice(pane) {
+    const hideRow = switchRow('Hide my IP in calls', 'Other people in a call cannot see your IP address: your voice and video go through the host instead of straight to them. Changing this during a call reconnects you and stops your camera and screen share.', 'hideIp', () => {
+      // Open connections already gave the address away or use the old path: start over.
+      const id = V.channel;
+      if (id) { voiceLeave(); voiceJoin(id); }
+    });
+    // Can always be turned off, but only turned on where there is a relay.
+    hideRow.querySelector('input').disabled = !S.turn && !prefs.hideIp;
     pane.append(
       card('Microphone',
         h('label', { class: 'set-row' }, words('Microphone', 'The device your voice is recorded with.'), micSel),
@@ -1813,7 +1829,10 @@ function settingsDialog(section) {
         switchRow('Echo cancellation', 'Stops the others hearing themselves through your speakers.', 'ec', () => micChanged(true)),
         switchRow('Automatic volume', 'Keeps your microphone at a steady level.', 'agc', () => micChanged(true))),
       card('Quality',
-        pickRow('Voice quality', 'Higher quality needs more upload for each person in the call.', 'voiceQ', Object.entries(VOICE_Q).map(([k, v]) => [k, v[0]]), tuneAll)));
+        pickRow('Voice quality', 'Higher quality needs more upload for each person in the call.', 'voiceQ', Object.entries(VOICE_Q).map(([k, v]) => [k, v[0]]), tuneAll)),
+      card('Privacy',
+        hideRow,
+        note((S.turn ? '' : NO_RELAY + ' ') + 'This setting is for this server only. The host can still see your IP address, and the host\'s own address is not hidden from people who join. Calls can lag more and look less sharp, and use more of the host\'s upload.')));
   }
 
   // ---- Video ----
@@ -2381,6 +2400,7 @@ function explainSecure() {
 async function voiceJoin(id) {
   if (V.channel === id || V.joining) return;
   if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) return explainSecure();
+  if (prefs.hideIp && !S.turn) return toast(NO_RELAY + ' To call without hiding it, turn off "Hide my IP in calls" in Settings, Voice.', true);
   if (V.channel) voiceLeave();
   V.joining = true;
   const gen = V.gen;
@@ -2621,7 +2641,7 @@ function peer(uid, initiator) {
   if (p) return p;
   // max-bundle: all four slots share one connection, so only one set of
   // network candidates is gathered and signalled (fewer server messages).
-  const pc = new RTCPeerConnection({ iceServers: iceServers(), bundlePolicy: 'max-bundle' });
+  const pc = new RTCPeerConnection(rtcConfig());
   p = { pc, audio: null, sound: null, camStream: null, screenStream: null, queue: [], remote: false, tuning: null };
   V.peers.set(uid, p);
   if (initiator) {
@@ -2643,7 +2663,12 @@ function peer(uid, initiator) {
   pc.onconnectionstatechange = () => {
     if (V.peers.get(uid) !== p) return;
     if (pc.connectionState === 'connected') tunePeer(p);
-    if (pc.connectionState === 'failed') toast('Could not connect voice with ' + uname(uid) + '.', true);
+    if (pc.connectionState === 'failed' && !p.failTold) {
+      p.failTold = true; // it can fail again while late addresses are tried
+      toast('Could not connect voice with ' + uname(uid) + '.'
+        + (prefs.hideIp ? ' While you hide your IP, they also need to have joined with the invite code.'
+          : !S.turn ? ' If they hide their IP, join with the invite code to hear each other.' : ''), true);
+    }
   };
   if (initiator) {
     pc.createOffer().then((o) => pc.setLocalDescription(o))

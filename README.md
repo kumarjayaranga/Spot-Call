@@ -118,11 +118,22 @@ Untick **Friends can join over the internet** before hosting to keep the
 server on your own network only.
 
 **Voice over the internet:** voice audio, camera video and screen
-sharing go directly between members (WebRTC), using a public STUN
-server to find a path. This works on most home connections but can fail
-between some pairs, mainly on mobile broadband. Text and files are not
-affected. Reliable voice everywhere needs a TURN relay, which this
-version does not include; you can pass your own with `--ice`.
+sharing go directly between members (WebRTC) when their routers allow
+it, using a public STUN server to find a path. When they do not, the call
+goes through a relay built into the host's Spot, for everyone who joined
+with the invite code. You can add servers of your own with `--ice`.
+
+**Hide my IP in calls:** in a direct call, the people you talk to can see
+your IP address. Turn on **Settings → Voice → Hide my IP in calls** to
+send your calls only through the host's relay. Spot then never falls back
+to a direct connection.
+
+- It hides your address from the other members, not from the host. The
+  host's own address is not hidden from people with the invite code.
+- It is off at first, and set for each server separately.
+- It needs the invite code, on both sides: someone who joined by address
+  on the same Wi-Fi cannot use it, and cannot hear a person who does.
+- Calls can lag more, and use more of the host's upload.
 
 Video uses far more upload than voice: your camera and screen are sent
 to each person in the call separately, so with four others a 720p camera

@@ -10,9 +10,9 @@ const app = fs.readFileSync(require.resolve('../web/app.js'), 'utf8');
 function client() {
   const boot = app.lastIndexOf('\nwire();');
   assert.ok(boot > 0);
-  const api = 'S, V, prefs, screenConstraints, screenNeedsRestart, screenQ, camQ, tuneNow, statsTick';
+  const api = 'S, V, prefs, screenConstraints, screenNeedsRestart, screenQ, camQ, tuneNow, statsTick, rtcConfig';
   return vm.runInNewContext(app.slice(0, boot) + '\nreturn {' + api + '};\n})();', {
-    window: {}, setInterval() {},
+    window: {}, location: { host: '127.0.0.1:7777' }, setInterval() {},
   });
 }
 
@@ -140,4 +140,18 @@ test('screen labels show measured local and decoded FPS even with detailed stats
   samples.get('in').framesPerSecond = 0;
   await statsTick();
   assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 0 fps');
+});
+
+test('Hide my IP uses only the relay, and never falls back without one', () => {
+  const { S, prefs, rtcConfig } = client();
+  S.ice = ['stun:stun.example:3478'];
+  S.turn = { urls: 'turn:127.0.0.1:1?transport=tcp', username: 'u', credential: 'c' };
+  assert.equal(rtcConfig().iceTransportPolicy, undefined);
+  assert.equal(rtcConfig().iceServers.length, 2);
+  prefs.hideIp = true;
+  assert.equal(rtcConfig().iceTransportPolicy, 'relay');
+  assert.deepEqual([...rtcConfig().iceServers].map((s) => s.urls), [S.turn.urls]);
+  S.turn = null;
+  assert.equal(rtcConfig().iceTransportPolicy, 'relay');
+  assert.equal(rtcConfig().iceServers.length, 0);
 });
