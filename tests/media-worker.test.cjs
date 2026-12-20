@@ -21,7 +21,7 @@ function worker() {
     configure(cfg) { this.cfg = cfg; }
     encode(f, o) {
       env.encoded.push({ rot: f.rotation, fw: f.displayWidth, at: f.timestamp / 1000, w: this.cfg.width, h: this.cfg.height, key: o.keyFrame, opts: o });
-      const out = () => this.cb.output({ type: o.keyFrame ? 'key' : 'delta', timestamp: f.timestamp, byteLength: env.size || 10, copyTo() {} });
+      const out = () => this.cb.output({ type: o.keyFrame ? 'key' : 'delta', timestamp: f.timestamp + (env.off || 0), byteLength: env.size || 10, copyTo() {} });
       if (env.hold) env.held.push(out); else out();
     }
     close() { this.state = 'closed'; }
@@ -368,4 +368,16 @@ test('iPhone: half the chosen rate still moves evenly, and an overload is told',
   w.env.hold = true;
   for (let i = 0; i < 1500; i++) { w.env.t++; if (w.env.t % 16 === 0) cast.feed(pic()); }
   assert.equal(w.env.posts.filter((m) => m.t === 'tooslow').length >= 1, true);
+});
+
+test('iPhone: times that come back a little off do not hold up sending', async () => {
+  for (const off of [-3, 3]) {
+    const w = worker(); w.setSmall(); w.env.off = off;
+    const cast = new w.Cast(1, 30);
+    await share(w, cast, 60, (t) => t % 20 === 0);
+    const a = w.env.encoded.length;
+    await share(w, cast, 6600, (t) => t % 33 === 0);
+    assert.equal(w.env.encoders, 1);
+    assert.ok(w.env.encoded.length - a > 190, (w.env.encoded.length - a) + ' pictures');
+  }
 });
