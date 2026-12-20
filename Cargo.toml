@@ -25,10 +25,10 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:wry", "dep:tao", "dep:tray-icon", "dep:reqwest", "dep:dirs", "dep:webview2-com", "dep:windows-core"]
+desktop = ["dep:wry", "dep:tao", "dep:tray-icon", "dep:dirs", "dep:webview2-com", "dep:windows-core"]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "time", "signal", "io-util", "process"] }
 axum = { version = "0.7", features = ["ws", "multipart"] }
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -53,9 +53,9 @@ md5 = { package = "md-5", version = "0.10" }
 wry = { version = "0.58", optional = true }
 tao = { version = "0.38", optional = true }
 tray-icon = { version = "0.28", optional = true }
-# Update check and download. Already built for iroh. It uses rustls with
+# Downloads: updates, and the program for browser joining. Already built for iroh. It uses rustls with
 # the ring provider, the same as the server.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # Finds the user's Downloads folder.
 dirs = { version = "7", optional = true }
 

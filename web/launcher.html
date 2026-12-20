@@ -100,7 +100,7 @@
   <section>
     <h2>Host a server</h2>
     <div id="hostOff" style="display:contents">
-      <p>Turn this PC into a server. You get an invite code, and friends on any network join with it. Windows may ask to allow network access the first time: choose Allow.</p>
+      <p>Turn this PC into a server. You get an invite link, and friends on any network join with it. Windows may ask to allow network access the first time: choose Allow.</p>
       <button class="btn primary wide" id="hostBtn">Start hosting</button>
       <label class="check"><input type="checkbox" id="internet"> Friends can join over the internet</label>
       <p class="fine">Uses the free public relay servers of the open-source iroh project to connect PCs on different networks. Everything sent is encrypted between your PC and your friend's PC. Untick to host for your own Wi-Fi only.</p>
@@ -108,7 +108,7 @@
     <div id="hostOn" style="display:contents" hidden>
       <div class="live">Your server is running</div>
       <div id="inviteBox" style="display:contents">
-        <p>Send your friends the invite link. It downloads Spot for them if they don’t have it, then joins. It never changes.</p>
+        <p>Send your friends the invite link. It works on any network, with or without Spot installed, and never changes.</p>
         <div class="addr" id="invite"></div>
         <div class="row"><button class="btn primary" id="copyBtn" type="button">Copy invite link</button><button class="btn" id="copyCodeBtn" type="button">Copy code</button><span class="fine" id="netState" style="color:var(--muted)"></span></div>
       </div>

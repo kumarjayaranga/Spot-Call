@@ -75,21 +75,22 @@ folder once you are happy. Invite codes now start with `spot-`; old
    server before you.
 4. Click **Copy invite link** and send the link to your friends.
 
-The link opens a page that joins Spot straight away, or downloads Spot
-first for friends who do not have it. After they click **Install**, Spot
-asks them once whether to join that server (the page puts the invite on
-the clipboard). The invite code is the part after `#`, which browsers
-never send to the web server. It never changes, so friends only need it
-once. Closing the
-window keeps the server running in the system tray; use the tray icon to
-open it again or to quit.
+The same link works for everyone, on any network, and never changes:
+
+- With Spot installed, it opens Spot and joins by itself. The browser may
+  ask once whether to open Spot.
+- Without Spot, the page shows **Download Spot** and **Join in browser**.
+  After installing, Spot asks once whether to join that server.
+
+Closing the window keeps the server running in the system tray; use the
+tray icon to open it again or to quit.
 
 ## Join a server
 
-Open the invite link and follow the page. Or, with Spot already installed:
+Open the invite link. That is all; then create an account. Anyone who has
+the link can create one.
 
-1. Paste the invite link or code into **Join a server** and click **Join**.
-2. Create an account. Anyone who has the invite code can create one.
+You can also paste the link into **Join a server** in Spot.
 
 Servers you joined stay in the **Recent** list.
 
@@ -115,26 +116,43 @@ makes an outgoing connection instead. Spot uses the open-source
 - iroh may ask your router (UPnP) to open one port for its own encrypted
   traffic, to make direct connections more likely.
 
+**Joining in a web browser:** a browser cannot use this connection, so it
+needs an ordinary web address. While you host, Spot runs Cloudflare's
+open-source program
+[cloudflared](https://github.com/cloudflare/cloudflared), which gives your
+server a temporary `https://….trycloudflare.com` address. No Cloudflare
+account is needed.
+
+- Spot downloads cloudflared once, the first time you host (56 MB), and
+  checks it is exactly the expected file.
+- The address changes each time you start hosting. Spot publishes the
+  current one next to its iroh address, and the invite page finds it
+  there. So the invite link stays the same, but browser guests have to
+  sign in again after the host restarts Spot.
+- **Cloudflare passes on everything browser guests send and receive, and
+  could read it**, including their password for your server. People who
+  join with the Spot program do not go through Cloudflare.
+- Cloudflare offers this for free without any uptime guarantee and means
+  it for testing. When it is down, joining with Spot still works.
+- The console server can turn it off with `--no-browsers`.
+
 Untick **Friends can join over the internet** before hosting to keep the
 server on your own network only.
 
 **Voice over the internet:** voice goes directly between members
 (WebRTC) when their routers allow it, using a public STUN server to find
-a path. When they do not, it goes through a relay built into the host's
-Spot, for everyone who joined with the invite code. You can add servers
-of your own with `--ice`. Camera and screen sharing always go through the
+a path. When they do not, it goes through the host's Spot after a few
+seconds. You can add servers of your own with `--ice`. Camera and screen sharing always go through the
 host, see [Video and screen share quality](#video-and-screen-share-quality).
 
 **Hide my IP in calls:** in a direct call, the people you talk to can see
 your IP address. Turn on **Settings → Voice → Hide my IP in calls** to
-send your voice only through the host's relay. Spot then never falls back
-to a direct connection.
+send your voice only through the host. Spot then never makes a direct
+connection to the other members.
 
 - It hides your address from the other members, not from the host. The
   host's own address is not hidden from people with the invite code.
 - It is off at first, and set for each server separately.
-- It needs the invite code, on both sides: someone who joined by address
-  on the same Wi-Fi cannot use it, and cannot hear a person who does.
 - Voice can lag more, and uses more of the host's upload.
 
 ## Voice settings
@@ -213,8 +231,9 @@ the original capture limits, Spot prompts you to stop and share again.
 
 ## Same Wi-Fi, no install
 
-People on the host's network can also open the address shown under the
-invite code (for example `http://192.168.1.50:7777`) in a web browser.
+People on the host's network can also open the address shown under
+**Invite people → Advanced** (the invite link itself when joining over the
+internet is off; for example `http://192.168.1.50:7777`) in a web browser.
 Browsers only allow the microphone, camera and screen sharing on secure
 pages, so for calls from a browser use the `https://…:7443` address and accept the certificate
 warning once (the certificate is made by the host's PC).
@@ -237,10 +256,12 @@ back; the server keeps running in the tray. For the lowest use, run
 
 ```
 spot-server [--port 7777] [--https-port 7443 | --no-https] [--data ./data]
-          [--max-upload-mb 25] [--ice url,url | --no-ice] [--internet]
+          [--max-upload-mb 25] [--ice url,url | --no-ice]
+          [--internet [--no-browsers]]
 ```
 
-`--internet` prints the invite code. Only tested on Windows so far.
+`--internet` prints the invite code. On Windows it also lets people join in
+a web browser; elsewhere that needs `cloudflared` installed. Only tested on Windows so far.
 
 ## Roles and safety
 
@@ -284,6 +305,8 @@ spot-server [--port 7777] [--https-port 7443 | --no-https] [--data ./data]
   the server unmutes everybody.
 - Volume above 100% needs the program's sound engine (Web Audio). If it
   cannot start, voices still play, at 100% at most.
+- Some mobile browsers cannot share the screen. Joining in a browser was
+  tested with Edge on Windows only.
 - Automatic updates and the "Saved to Downloads" notes exist in the
   desktop program only. In a web browser, downloads go wherever the
   browser puts them.

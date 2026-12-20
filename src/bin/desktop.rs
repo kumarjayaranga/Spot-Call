@@ -228,10 +228,6 @@ struct Download {
     asked_open: bool,
 }
 
-/// Asked before an invite link joins a server Spot does not know yet.
-const LINK_QUESTION: &str = "Join this Spot server?\n\nYou opened an invite link. Spot will open the server it leads to \
-    (and leave the server you have open now).\n\nOnly join if you trust the person who sent the link.";
-
 /// The web view's options. The first two are wry's own defaults. The rest
 /// keep calls and screen sharing at full speed while Spot is minimised, in
 /// the tray or behind a game: otherwise the browser treats the window as
@@ -858,12 +854,6 @@ impl Shell {
         }
     }
 
-    /// Send the launcher page what it should display.
-    /// The invite code is one of the servers in Recent.
-    fn knows(&self, code: &str) -> bool {
-        self.settings.recent.iter().any(|r| invite_in(&r.addr).as_deref() == Some(code))
-    }
-
     /// The window handle that native questions belong to.
     fn owner(&self) -> isize {
         #[cfg(windows)]
@@ -914,6 +904,7 @@ impl Shell {
         }
     }
 
+    /// Send the launcher page what it should display.
     fn push_state(&self) {
         if !self.at_launcher() {
             return;
@@ -1935,7 +1926,6 @@ fn main() {
     } else {
         all.into_iter()
     };
-    let link_join = join_now.is_some();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--data" => data_arg = args.next().map(PathBuf::from),
@@ -2123,11 +2113,6 @@ fn main() {
                     if confirm(owner, "Join the server from your invite link?\n\nYou opened a Spot invite link before installing Spot. Spot can join that server now.") {
                         join_now = Some(code);
                     }
-                } else if link_join {
-                    // An invite link: a web page can open one too, so ask.
-                    if !join_now.as_deref().is_some_and(|c| shell.knows(c)) && !confirm(shell.owner(), LINK_QUESTION) {
-                        join_now = None;
-                    }
                 }
                 let host_too = host_now || shell.settings.autohost;
                 if let Some(addr) = join_now.take() {
@@ -2155,7 +2140,7 @@ fn main() {
                     shell.show(target);
                     if shell.busy.is_some() {
                         confirm_ok(shell.owner(), "Spot is busy right now. Open the invite link again in a moment.");
-                    } else if shell.knows(&code) || confirm(shell.owner(), LINK_QUESTION) {
+                    } else {
                         // Via the start screen, so "Joining…" and any error show there.
                         shell.navigate(HOME);
                         shell.start_join(&code);

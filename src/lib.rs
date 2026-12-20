@@ -8,6 +8,7 @@ mod pace;
 pub mod store;
 mod turn;
 mod tls;
+mod web_tunnel;
 pub mod util;
 mod ws;
 
@@ -37,6 +38,8 @@ pub struct Config {
     pub web_dir: Option<PathBuf>,
     /// Let people join from other networks with an invite code.
     pub internet: bool,
+    /// With `internet`: also let them join from a web browser.
+    pub browsers: bool,
 }
 
 impl Default for Config {
@@ -49,6 +52,7 @@ impl Default for Config {
             ice: vec!["stun:stun.l.google.com:19302".to_string()],
             web_dir: None,
             internet: false,
+            browsers: true,
         }
     }
 }
@@ -91,8 +95,9 @@ pub struct App {
     pub name: RwLock<String>,
     pub conns: Mutex<HashMap<u64, Conn>>,
     pub voice: Mutex<HashMap<u64, Voice>>,
-    /// Media connections, by the main connection they belong to.
-    pub media: Mutex<HashMap<u64, Arc<media::Peer>>>,
+    /// Media connections, by the main connection they belong to and whether
+    /// they are the one for voice.
+    pub media: Mutex<HashMap<(u64, bool), Arc<media::Peer>>>,
     /// People muted for everyone by an admin ("server mute"). Kept in
     /// memory until they are unmuted or the server restarts, also while
     /// they are out of voice. Voice travels directly between the clients,
@@ -104,6 +109,8 @@ pub struct App {
     pub https_on: bool,
     /// Internet joining, when it is switched on and could start.
     pub internet: Option<internet::Host>,
+    /// Where web browsers on other networks reach this server right now.
+    pub web: Mutex<Option<String>>,
     /// The call relay (see turn.rs).
     pub turn: Option<turn::Turn>,
     limiter: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -357,6 +364,9 @@ impl App {
             count(ip, 120)
         } else if ip.is_loopback() {
             count(ip, 15) && count(shared, 120)
+        } else if web_tunnel::is_guest(ip) {
+            // The same for browser guests, who can change address as easily.
+            count(ip, 15) && count(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 120)
         } else {
             count(ip, 15)
         }
@@ -449,6 +459,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         next_conn: AtomicU64::new(1),
         https_on: tls.is_some(),
         internet,
+        web: Mutex::new(None),
         turn,
         limiter: Mutex::new(HashMap::new()),
         reg_lock: Mutex::new(()),
@@ -462,6 +473,11 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
     }
 
     let router = api::router(app.clone());
+    if app.internet.is_some() && app.cfg.browsers {
+        if let Err(e) = web_tunnel::start(&app, router.clone()).await {
+            eprintln!("Browser joining is off: {e}");
+        }
+    }
     let svc = router.clone().into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, svc).await {

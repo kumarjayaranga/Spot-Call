@@ -392,7 +392,6 @@ function rtcConfig() {
   if (prefs.hideIp) { c.iceTransportPolicy = 'relay'; c.iceServers = c.iceServers.filter((s) => s.credential); }
   return c;
 }
-const NO_RELAY = 'Your IP address can only be hidden when you join with the invite code.';
 
 // ---- sign in ----------------------------------------------------------------
 let authMode = 'login';
@@ -1010,7 +1009,7 @@ function renderMessages(keepScroll) {
     kids.push(h('div', { class: 'intro' }, h('div', { class: 'big' }, icon(c && c.private ? 'lock' : 'hash', 22)),
       h('h3', null, 'Welcome to ' + (c && c.private ? '' : '#') + (c ? c.name : '')),
       h('p', null, c && c.private ? 'This is the very beginning of this private channel. Only its members and the staff can see it.' : 'This is the very beginning of this channel.')));
-    if (S.invite) kids.push(h('div', { class: 'invite-row' }, h('span', null, 'Send friends the invite link. It installs Spot for them if they don’t have it, then joins.'),
+    if (S.invite) kids.push(h('div', { class: 'invite-row' }, h('span', null, 'Send friends the invite link. It works on any network, with or without Spot installed.'),
       h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(invitePage(S.invite), 'Invite link') }, 'Copy invite link')));
   }
   let prev = null;
@@ -1386,38 +1385,34 @@ function pickSuggest(i) {
 }
 
 // ---- dialogs: server, channels, members, settings -------------------------------
-// The invite link: a page that opens Spot, or offers to download it first.
-// The code goes after "#", so it is never sent to the web server.
+// The invite link: a page that opens Spot and joins, or offers to download
+// it or to join in the browser. The code goes after "#", so it is never
+// sent to the web server.
 const invitePage = (code) => 'https://kumarjayaranga.github.io/Spot-Call/join/#' + code;
-function inviteLink() {
-  const loopback = /^(localhost|127\.|\[::1\])/.test(location.hostname);
-  const base = loopback && S.lanIp ? 'http://' + S.lanIp + ':' + S.port : location.origin;
-  return base + '/#join';
-}
+// This server's address on its own network.
+const lanLink = () => (S.lanIp ? 'http://' + S.lanIp + ':' + S.port : location.origin) + '/#join';
 
 function serverDialog() {
   dialog(S.server.name, (body, close) => {
     const isOwner = rank(me()) === 3;
-    {
-      body.append(h('h4', null, 'Invite people'));
-      if (S.invite) {
-        const invLink = h('input', { class: 'copy', readOnly: true, value: invitePage(S.invite) });
-        const code = h('input', { class: 'copy', readOnly: true, value: S.invite });
-        body.append(
-          h('p', null, 'Send this link to a friend on any network. If they have Spot, it opens and joins. If not, the page downloads Spot, and Spot joins by itself after installing. The link never changes; anyone who has it can join.'),
-          h('div', { class: 'row' }, invLink, h('button', { class: 'btn small primary', type: 'button', onclick: () => copyText(invLink.value, 'Invite link') }, 'Copy')),
-          h('p', null, 'Or the invite code alone, to paste into Join:'),
-          h('div', { class: 'row' }, code, h('button', { class: 'btn small', type: 'button', onclick: () => copyText(code.value, 'Invite code') }, 'Copy')));
-      }
-      const link = h('input', { class: 'copy', readOnly: true, value: inviteLink() });
-      body.append(
-        h('p', null, S.invite ? 'On the same Wi-Fi, this address also works, in Spot or in a web browser:' : 'This server is open to the local network only. Send this address to someone on the same Wi-Fi:'),
-        h('div', { class: 'row' }, link, h('button', { class: 'btn small', type: 'button', onclick: () => copyText(link.value, 'Address') }, 'Copy')));
-      if (S.httpsPort && S.lanIp) {
-        body.append(h('p', null, 'People joining from a web browser on another device need the secure address for voice: ',
-          h('b', null, 'https://' + S.lanIp + ':' + S.httpsPort), '. Their browser shows a certificate warning once, because the certificate is made by this PC.'));
-      }
+    const copyRow = (value, what, main) => {
+      const box = h('input', { class: 'copy', readOnly: true, value, 'aria-label': what, onfocus: () => { box.select(); requestAnimationFrame(() => { box.scrollLeft = 0; }); } });
+      return h('div', { class: 'row' }, box, h('button', { class: 'btn small' + (main ? ' primary' : ''), type: 'button', onclick: () => copyText(value, what) }, 'Copy'));
+    };
+    body.append(h('h4', null, 'Invite people'),
+      copyRow(S.invite ? invitePage(S.invite) : lanLink(), 'Invite link', true),
+      h('p', null, S.invite ? 'Send this link to a friend. It works on any network, with or without Spot installed.'
+        : 'Send this link to someone on the same Wi-Fi. Joining over the internet is off.'));
+    const more = h('details', { class: 'more' }, h('summary', null, 'Advanced'));
+    if (S.invite) {
+      more.append(h('p', null, 'Invite code, to paste into Join in Spot:'), copyRow(S.invite, 'Invite code'),
+        h('p', null, 'Address on the same Wi-Fi, for Spot or a web browser:'), copyRow(lanLink(), 'Address'));
     }
+    if (S.httpsPort && S.lanIp) {
+      more.append(h('p', null, 'Address for voice in a web browser on the same Wi-Fi. It shows a certificate warning once, because this PC makes the certificate:'),
+        copyRow('https://' + S.lanIp + ':' + S.httpsPort, 'Address'));
+    }
+    if (more.children.length > 1) body.append(more);
     if (isOwner) {
       const name = h('input', { value: S.server.name, maxLength: 40 });
       body.append(h('h4', null, 'Server'),
@@ -1780,8 +1775,6 @@ function settingsDialog(section) {
       const id = V.channel;
       if (id) { voiceLeave(); voiceJoin(id); }
     });
-    // Can always be turned off, but only turned on where there is a relay.
-    hideRow.querySelector('input').disabled = !S.turn && !prefs.hideIp;
     pane.append(
       card('Microphone',
         h('label', { class: 'set-row' }, words('Microphone', 'The device your voice is recorded with.'), micSel),
@@ -1797,7 +1790,7 @@ function settingsDialog(section) {
         pickRow('Voice quality', 'Higher quality needs more upload for each person in the call.', 'voiceQ', Object.entries(VOICE_Q).map(([k, v]) => [k, v[0]]), tuneAll)),
       card('Privacy',
         hideRow,
-        note((S.turn ? '' : NO_RELAY + ' ') + 'This setting is for this server only. The host can still see your IP address, and the host\'s own address is not hidden from people who join. Voice can lag more, and uses more of the host\'s upload.')));
+        note('This setting is for this server only. The host can still see your IP address, and the host\'s own address is not hidden from people who join. Voice can lag more, and uses more of the host\'s upload.')));
   }
 
   // ---- Video ----
@@ -2364,7 +2357,6 @@ function explainSecure() {
 async function voiceJoin(id) {
   if (V.channel === id || V.joining) return;
   if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) return explainSecure();
-  if (prefs.hideIp && !S.turn) return toast(NO_RELAY + ' To call without hiding it, turn off "Hide my IP in calls" in Settings, Voice.', true);
   if (V.channel) voiceLeave();
   V.joining = true;
   const gen = V.gen;
@@ -2434,7 +2426,7 @@ function dropEar(uid, p, key) {
   if (!ear) return;
   if (key === 'audio') dropMeter(uid);
   for (const n of [ear.src, ear.gain]) if (n) { try { n.disconnect(); } catch { /* already gone */ } }
-  ear.el.srcObject = null; ear.el.remove();
+  if (ear.el) { ear.el.srcObject = null; ear.el.remove(); }
   p[key] = null;
 }
 function applyEar(uid, ear) {
@@ -2446,7 +2438,7 @@ function applyEar(uid, ear) {
   const vol = silent ? 0 : (screen ? mine.svol : mine.vol) / 100;
   const web = !!ear.gain && ctxLive(V.ctx);
   if (ear.gain) ear.gain.gain.value = web ? vol : 0;
-  if (!ear.el) return; // a screen's sound, see hubSound
+  if (!ear.el) return; // through the host, see hubSound and hearRelayed
   ear.el.muted = web || silent;
   ear.el.volume = Math.min(1, vol);
 }
@@ -2456,11 +2448,13 @@ function applyHearing() {
 }
 
 function closePeer(uid, p) {
+  clearTimeout(p.timer);
   try { p.pc.close(); } catch { /* already closed */ }
   dropEar(uid, p, 'audio');
   hubDrop(uid + '|cam'); hubDrop(uid + '|screen');
   dropMeter(uid);
   V.peers.delete(uid); V.speaking.delete(uid);
+  if (p.relay) relayTo();
   // Also when the call view is hidden, so no video keeps a stream alive.
   dropTile('u' + uid); dropTile('s' + uid);
 }
@@ -2529,7 +2523,9 @@ function serverMute(uid, muted) {
 // Every connection has one sound track each way: the processed microphone
 // (see buildMic). It is swapped with replaceTrack, without a new offer.
 function sendMic(track) {
+  relayMic();
   for (const p of V.peers.values()) {
+    if (p.relay) continue;
     const tr = p.pc.getTransceivers()[0];
     if (tr) tr.sender.replaceTrack(track).then(() => tunePeer(p), () => {}); // else the answer picks it up
   }
@@ -2539,7 +2535,7 @@ function sendMic(track) {
 function tunePeer(p) {
   p.tuning = (p.tuning || Promise.resolve()).then(() => tuneNow(p)).catch(() => {});
 }
-function tuneAll() { for (const p of V.peers.values()) tunePeer(p); }
+function tuneAll() { for (const p of V.peers.values()) tunePeer(p); relayMic(); }
 async function tuneNow(p) {
   if (!p.pc.currentRemoteDescription || p.pc.signalingState === 'closed') return;
   const tr = p.pc.getTransceivers()[0];
@@ -2555,21 +2551,22 @@ async function tuneNow(p) {
 // nothing, so that they keep their size, frame rate and sharpness on any
 // network; a slow one adds delay (see media-worker.js and src/media.rs).
 const HUB_OLD = 'This browser cannot show or send camera and screen sharing. Use the Spot program, Chrome or Edge.';
-const hub = { w: null, shows: new Map(), ears: new Map(), stats: null, notes: new Map() };
+const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, notes: new Map() };
+const hubUrl = () => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media';
 const hubWorks = () => !!(window.Worker && window.VideoEncoder && window.VideoDecoder);
 function hubOpen() {
   hubClose();
   if (!hubWorks() || !S.media) return;
   const w = hub.w = new Worker('media-worker.js');
   w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); };
-  w.postMessage({ t: 'open', key: S.media, direct: !!window.MediaStreamTrackGenerator,
-    url: (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media' });
+  w.postMessage({ t: 'open', key: S.media, direct: !!window.MediaStreamTrackGenerator, url: hubUrl() });
   hubSend(1, V.cam); hubSend(2, V.screen); hubSendSound(V.screenAudio);
   hubView();
 }
 function hubClose() {
   if (hub.w) hub.w.postMessage({ t: 'close' });
-  hub.w = hub.stats = null;
+  if (hub.v) hub.v.postMessage({ t: 'close' });
+  hub.w = hub.v = hub.stats = null;
   for (const k of [...hub.shows.keys()]) hubDrop(k);
   hub.notes.clear();
 }
@@ -2663,6 +2660,63 @@ function hubTidy() {
   }
   if (V.channel && !hubWorks() && S.voice.some((v) => v.channel === V.channel && v.user !== S.me && (v.video || v.screen))) hubNote('old', HUB_OLD, true);
 }
+// ---- voice through the host ----
+// For two people whose PCs cannot reach each other directly (strict
+// networks, hidden IP addresses, web browsers): their voice takes the way
+// through the host, on a connection of its own.
+const RELAY_AFTER = 6000; // ms without a direct connection
+function relayVoice(uid, tell) {
+  const p = V.peers.get(uid);
+  if (!p || p.relay) return;
+  if (!window.AudioEncoder || !window.AudioDecoder) {
+    return toast('Could not connect voice with ' + uname(uid) + '. ' + HUB_OLD, true);
+  }
+  p.relay = true;
+  clearTimeout(p.timer);
+  dropEar(uid, p, 'audio');
+  try { p.pc.close(); } catch { /* already closed */ }
+  if (tell) send({ t: 'signal', to: uid, data: { relay: true } });
+  if (!hub.v && S.media) {
+    const w = hub.v = new Worker('media-worker.js');
+    w.onmessage = (e) => { if (hub.v === w && e.data.t === 'voice') hearRelayed(e.data); };
+    w.postMessage({ t: 'open', key: S.media, voice: true, url: hubUrl() });
+    relayMic();
+  }
+  relayTo();
+}
+function relayTo() { if (hub.v) hub.v.postMessage({ t: 'to', users: [...V.peers].filter(([, p]) => p.relay).map(([uid]) => uid) }); }
+function relayMic() {
+  if (!hub.v || !V.sent || !window.MediaStreamTrackProcessor) return;
+  const { readable } = new MediaStreamTrackProcessor({ track: V.sent });
+  hub.v.postMessage({ t: 'sendsound', readable, bitrate: (VOICE_Q[prefs.voiceQ] || VOICE_Q.standard)[1] }, [readable]);
+}
+// Pieces of 20 ms, played end to end. How much is kept in store follows how
+// unevenly they arrive; what comes too late is skipped, so it stays live.
+function hearRelayed(m) {
+  const p = V.peers.get(m.uid), ctx = V.ctx;
+  if (!p || !p.relay || !ctx || !V.bus || ctx.state !== 'running') return;
+  let ear = p.audio;
+  if (!ear) {
+    ear = p.audio = { key: 'audio', el: null, src: ctx.createGain(), gain: ctx.createGain(), next: 0, store: 0.06 };
+    ear.src.connect(ear.gain).connect(V.bus);
+    applyEar(m.uid, ear);
+    meterNode(m.uid, ear.src);
+  }
+  const t = ctx.currentTime;
+  if (ear.next < t + 0.005) {
+    if (ear.next) ear.store = Math.min(0.4, ear.store * 1.4);
+    ear.next = t + ear.store;
+  }
+  if (ear.next - t > ear.store + 0.12) return;
+  ear.store = Math.max(0.04, ear.store * 0.9997);
+  const buf = ctx.createBuffer(1, m.x.length, m.rate);
+  buf.copyToChannel(m.x, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ear.src);
+  src.start(ear.next);
+  ear.next += buf.duration;
+}
 const hubStream = (uid, what) => { const s = hub.shows.get(uid + '|' + what); return s ? s.stream : null; };
 // A screen's sound arrives in small pieces, each with the moment it belongs
 // to the picture. They are played end to end, a hair faster or slower to
@@ -2698,8 +2752,11 @@ function peer(uid, initiator) {
   let p = V.peers.get(uid);
   if (p) return p;
   const pc = new RTCPeerConnection(rtcConfig());
-  p = { pc, audio: null, queue: [], remote: false, tuning: null };
+  p = { pc, audio: null, queue: [], remote: false, tuning: null, relay: false };
   V.peers.set(uid, p);
+  // Hiding the address without a relay: there is no direct way to wait for.
+  p.timer = setTimeout(() => { if (V.peers.get(uid) === p && pc.connectionState !== 'connected') relayVoice(uid, true); },
+    prefs.hideIp && !S.turn ? 300 : RELAY_AFTER);
   if (initiator) {
     pc.addTransceiver(V.sent || 'audio', { direction: 'sendrecv', streams: V.stream ? [V.stream] : [] });
   }
@@ -2711,12 +2768,7 @@ function peer(uid, initiator) {
   pc.onconnectionstatechange = () => {
     if (V.peers.get(uid) !== p) return;
     if (pc.connectionState === 'connected') tunePeer(p);
-    if (pc.connectionState === 'failed' && !p.failTold) {
-      p.failTold = true; // it can fail again while late addresses are tried
-      toast('Could not connect voice with ' + uname(uid) + '.'
-        + (prefs.hideIp ? ' While you hide your IP, they also need to have joined with the invite code.'
-          : !S.turn ? ' If they hide their IP, join with the invite code to hear each other.' : ''), true);
-    }
+    if (pc.connectionState === 'failed') relayVoice(uid, true);
   };
   if (initiator) {
     pc.createOffer().then((o) => pc.setLocalDescription(o))
@@ -2733,9 +2785,11 @@ async function onSignal(m) {
   // server dropped their old entry. Start over instead of reusing the old one.
   if (d.sdp && d.sdp.type === 'offer') {
     const old = V.peers.get(m.from);
-    if (old && (old.pc.remoteDescription || old.pc.signalingState !== 'stable')) closePeer(m.from, old);
+    if (old && (old.relay || old.pc.remoteDescription || old.pc.signalingState !== 'stable')) closePeer(m.from, old);
   }
   const p = peer(m.from, false);
+  if (d.relay) return relayVoice(m.from, false);
+  if (p.relay) return; // an offer still on its way; voice goes through the host now
   try {
     if (d.sdp) {
       await p.pc.setRemoteDescription(d.sdp);
@@ -3154,7 +3208,7 @@ function perSec(key, value, ts) {
 // The voice connection with one person.
 async function peerStats(uid, p) {
   const r = await p.pc.getStats();
-  const out = { in: {}, out: {}, rtt: null, relay: null, remote: {} };
+  const out = { in: {}, out: {}, rtt: null, relay: p.relay || null, remote: {} };
   let pairId = null;
   r.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId; });
   r.forEach((s) => {

@@ -27,12 +27,12 @@
   ol { margin: 16px 0 0; padding: 14px 16px 14px 34px; border-radius: 12px; background: rgb(255 255 255 / .04); text-align: left; color: var(--muted); font-size: 14px; }
   ol li + li { margin-top: 6px; }
   ol b { color: var(--text); font-weight: 600; }
-  .code { display: flex; gap: 8px; margin-top: 10px; }
-  .code input { flex: 1; min-width: 0; padding: 9px 10px; border: 0; border-radius: 10px; background: #0d0d10; color: var(--text); box-shadow: inset 0 0 0 1px var(--line); font: 12.5px "Cascadia Code", Consolas, monospace; }
-  .code .btn { width: auto; margin: 0; padding: 9px 14px; }
   .fine { margin-top: 18px; font-size: 12.5px; color: #75757f; }
   .fine a { color: var(--muted); }
   .bad { color: #ff6b61; }
+  .note { margin: 12px 0 0; font-size: 14px; }
+  .btn:disabled { opacity: .7; cursor: default; }
+  .link { padding: 0; border: 0; background: none; color: var(--text); font: inherit; text-decoration: underline; cursor: pointer; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -41,29 +41,29 @@
   <img class="logo" src="icon.png" alt="">
   <img class="word" src="wordmark.png" alt="Spot">
 
-  <section id="invited" hidden>
+  <section id="opening" hidden>
+    <h1>Opening Spot…</h1>
+    <p>If your browser asks, choose <b>Open</b>. Spot then joins by itself.</p>
+    <p class="or">Nothing happened? <button class="link" id="otherBtn" type="button">Other ways to join</button></p>
+  </section>
+
+  <section id="choose" hidden>
     <h1>You're invited to a Spot server</h1>
     <p>Spot is free chat with voice, video and screen sharing, hosted on a friend's PC.</p>
-
-    <a class="btn primary" id="openBtn" href="#">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
-      I have Spot: join now
-    </a>
-    <div class="or">Don't have Spot yet?</div>
-    <a class="btn" id="getBtn" href="https://github.com/kumarjayaranga/Spot-Call/releases/latest/download/Spot.exe">
+    <a class="btn primary" id="getBtn" href="https://github.com/kumarjayaranga/Spot-Call/releases/latest/download/Spot.exe">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-      Download Spot for Windows
+      Download Spot
     </a>
-
+    <button class="btn" id="webBtn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></svg>
+      <span>Join in browser</span>
+    </button>
+    <p class="note bad" id="webNote" role="alert" hidden></p>
     <ol id="steps" hidden>
       <li>Open <b>Spot.exe</b> from your downloads. If Windows warns that it is not signed, choose <b>More info</b>, then <b>Run anyway</b>.</li>
       <li>Click <b>Install</b>.</li>
-      <li>Spot asks <b>"Join the server from your invite link?"</b> Click <b>Yes</b>, then create your account.</li>
+      <li>Spot asks <b>"Join the server from your invite link?"</b> Click <b>Yes</b>.</li>
     </ol>
-
-    <p class="or">Didn't join by itself? Paste this code into Join in Spot:</p>
-    <div class="code"><input id="code" readonly aria-label="Invite code"><button class="btn" id="copyBtn" type="button">Copy</button></div>
-    <p class="fine" id="notWin" hidden>Spot runs on Windows 10 and 11. Open this link on a Windows PC.</p>
   </section>
 
   <section id="broken" hidden>
@@ -77,44 +77,110 @@
 <script>
 // The invite code is after "#": browsers never send that part to the web
 // server, so the code stays between you and the person who sent the link.
-function show() {
-  document.getElementById('broken').hidden = true;
-  document.getElementById('invited').hidden = true;
+const $ = (id) => document.getElementById(id);
+const windows = /Windows NT/i.test(navigator.userAgent);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let code = '';
+function view(id) { for (const s of ['opening', 'choose', 'broken']) $(s).hidden = s !== id; }
+
+function start() {
   let raw = location.hash.slice(1);
   try { raw = decodeURIComponent(raw); } catch { /* a broken % sequence: use it as it is */ }
   raw = raw.trim().toLowerCase();
-  const m = raw.match(/(?:^|[^a-z0-9])((?:spot|ma)-[0-9a-f]{64})(?![0-9a-f])/) || raw.match(/^((?:spot|ma)-[0-9a-f]{64})$/);
-  if (!m) { document.getElementById('broken').hidden = false; return; }
-  const code = m[1].replace(/^ma-/, 'spot-');
-  const appLink = 'spot://join/' + code;
-  document.getElementById('invited').hidden = false;
-  document.getElementById('code').value = code;
-  document.getElementById('openBtn').href = appLink;
-  if (!/Windows/i.test(navigator.userAgent)) document.getElementById('notWin').hidden = false;
-
-  shown = code;
+  const m = raw.match(/(?:^|[^a-z0-9])(?:spot|ma)-([0-9a-f]{64})(?![0-9a-f])/);
+  if (!m) return view('broken');
+  code = 'spot-' + m[1];
+  $('webNote').hidden = $('steps').hidden = true;
+  // Spot is a Windows program; anywhere else the browser is the way in.
+  $('getBtn').hidden = !windows;
+  $('webBtn').classList.toggle('primary', !windows);
+  if (windows) openSpot(); else view('choose');
 }
-let shown = '';
+
+// Opens Spot when it is installed. A page cannot ask whether it is. But the
+// browser's question, or Spot's window, takes the focus away from this page;
+// if that does not happen soon, there is no Spot here.
+let tries = 0;
+async function openSpot() {
+  const mine = ++tries;
+  view('opening');
+  let opened = false;
+  const seen = () => { opened = true; };
+  addEventListener('blur', seen); addEventListener('pagehide', seen); document.addEventListener('visibilitychange', seen);
+  if (/Firefox/i.test(navigator.userAgent)) {
+    // Firefox would replace the page with an error when there is no Spot.
+    const f = document.createElement('iframe');
+    f.hidden = true; f.src = 'spot://join/' + code;
+    document.body.append(f);
+    setTimeout(() => f.remove(), 5000);
+  } else location.href = 'spot://join/' + code;
+  for (let i = 0; i < 25 && !opened; i++) await sleep(100);
+  removeEventListener('blur', seen); removeEventListener('pagehide', seen); document.removeEventListener('visibilitychange', seen);
+  if (!opened && mine === tries) view('choose');
+}
+
+// ---- joining in the browser ----
+// The host's web address changes at every start. The current one is in the
+// signed DNS record of the host's key, which the invite code names.
+function recordName(hex) {
+  const abc = 'ybndrfg8ejkmcpqxot1uwisza345h769';
+  let bits = '', out = '';
+  for (const c of hex) bits += parseInt(c, 16).toString(2).padStart(4, '0');
+  for (let i = 0; i < bits.length; i += 5) out += abc[parseInt(bits.slice(i, i + 5).padEnd(5, '0'), 2)];
+  return '_iroh.' + out + '.dns.iroh.link';
+}
+async function ask(url, ms, headers) {
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), ms);
+  try { const r = await fetch(url, { headers, signal: stop.signal, cache: 'no-store', credentials: 'omit' }); return r.ok ? await r.json() : null; } catch { return null; } finally { clearTimeout(timer); }
+}
+// What the record says: the web address, '' when the host has none, null
+// when there is no record at all.
+async function lookUp() {
+  const q = '?type=TXT&name=' + recordName(code.slice(5));
+  const answers = await Promise.all(['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve']
+    .map((u) => ask(u + q, 6000, { accept: 'application/dns-json' })));
+  let known = null;
+  for (const a of answers) {
+    for (const r of (a && a.Answer) || []) {
+      if (known === null) known = '';
+      const m = /\bweb=([a-z0-9-]{1,63})(?:"|\s|$)/.exec(r.data || '');
+      if (m) known = 'https://' + m[1] + '.trycloudflare.com';
+    }
+  }
+  return known;
+}
+async function joinWeb() {
+  const btn = $('webBtn'), label = btn.querySelector('span'), note = $('webNote');
+  btn.disabled = true; note.hidden = true; label.textContent = 'Looking for the server…';
+  let found = null;
+  // A host that has just started needs up to a minute to be found.
+  for (let i = 0; i < 4; i++) {
+    const at = await lookUp();
+    if (at !== null) found = at;
+    const info = at && await ask(at + '/api/info', 8000);
+    if (info && info.app === 'ma-servers') { label.textContent = 'Joining…'; location.href = at + '/#join'; await sleep(8000); break; }
+    if (i < 3) await sleep(2500);
+  }
+  btn.disabled = false; label.textContent = 'Join in browser';
+  note.textContent = found === '' ? 'The host is online, but not ready for browsers. Their Spot may be an older version, or still starting. Try again in a minute, or use Spot.'
+    : 'The server is not online right now. Ask your friend to open Spot, then try again.';
+  note.hidden = false;
+}
+
 async function copy(text) {
-  try { await navigator.clipboard.writeText(text); return true; } catch { /* below */ }
+  try { await navigator.clipboard.writeText(text); return; } catch { /* below */ }
   const t = document.createElement('textarea'); t.value = text; t.style.cssText = 'position:fixed;opacity:0';
   document.body.append(t); t.select();
-  let ok = false; try { ok = document.execCommand('copy'); } catch { /* nothing more */ }
-  t.remove(); return ok;
+  try { document.execCommand('copy'); } catch { /* nothing more */ }
+  t.remove();
 }
-  // Downloading: the code goes on the clipboard, and Spot offers to join it
-  // the first time it starts.
-  document.getElementById('getBtn').addEventListener('click', () => {
-    if (shown) copy(shown);
-    document.getElementById('steps').hidden = false;
-  });
-  const copyBtn = document.getElementById('copyBtn');
-  copyBtn.addEventListener('click', async () => {
-    copyBtn.textContent = (await copy(shown)) ? 'Copied' : 'Select and copy';
-    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
-  });
-show();
-addEventListener('hashchange', show);
+// Downloading: the code goes on the clipboard, and Spot offers to join it
+// the first time it starts.
+$('getBtn').addEventListener('click', () => { copy(code); $('steps').hidden = false; });
+$('webBtn').addEventListener('click', joinWeb);
+$('otherBtn').addEventListener('click', () => { tries++; view('choose'); });
+start();
+addEventListener('hashchange', start);
 </script>
 </body>
 </html>

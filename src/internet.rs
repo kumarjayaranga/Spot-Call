@@ -14,6 +14,7 @@
 
 use crate::store::Res;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt};
+use iroh::address_lookup::UserData;
 use iroh::{Endpoint, EndpointId, SecretKey};
 
 /// The part of an invite code that identifies a host: its public key.
@@ -128,6 +129,13 @@ impl Host {
     /// The invite code. It stays the same for as long as the data folder is kept.
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    /// Publishes (or takes back) the web address browsers join at, in the
+    /// same signed DNS record through which members find this host.
+    pub fn publish_web(&self, name: Option<&str>) {
+        let data = name.and_then(|n| UserData::try_from(crate::web_tunnel::record(n)).ok());
+        self.endpoint.set_user_data_for_address_lookup(data);
     }
 
     /// Waits until a relay is connected, so people outside can reach this PC.

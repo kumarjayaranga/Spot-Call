@@ -9,7 +9,7 @@
 
 const FRAME = 1, ACK = 2, HEAD = 24;
 const KEY = 1, LANEKEY = 2;
-const CAMERA = 1, SCREEN = 2, SOUND = 3;
+const CAMERA = 1, SCREEN = 2, SOUND = 3, VOICE = 4;
 const MAX_BEHIND = 10000; // ms; further behind than this jumps to live
 const KEY_EVERY = 2000; // ms between full pictures, where a jump can land
 const QP = { avc: 23, av1: 96, vp9: 30 }; // sharpness: lower is sharper and larger
@@ -17,6 +17,10 @@ const MIN_FLIGHT = 512 * 1024, MAX_FLIGHT = 24 * 1024 * 1024;
 
 let ws = null, url = '', key = '', open = false, stopped = false, retry = 0;
 let view = true, direct = false;
+// A second copy of this worker, with its own connection, carries voice for
+// people whose PCs cannot reach each other directly: live, so late sound is
+// left out instead of kept.
+let voice = false, to = [];
 const post = (m, t) => self.postMessage(m, t || []);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const now = () => performance.now();
@@ -42,13 +46,13 @@ function connect() {
   ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   const me = ws;
-  me.onopen = () => me.send(JSON.stringify({ t: 'open', key }));
+  me.onopen = () => me.send(JSON.stringify({ t: 'open', key, voice }));
   me.onmessage = (e) => {
     if (me !== ws) return;
     if (typeof e.data !== 'string') return onBinary(e.data);
     const m = JSON.parse(e.data);
     if (m.t === 'clock') { onClock(m); if (!open) ready(); }
-    else if (m.t === 'opened') { clocks = []; askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); }
+    else if (m.t === 'opened') { clocks = []; askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); if (voice) tell({ t: 'to', users: to }); }
     else if (m.t === 'key') { const c = casts.get(m.kind); if (c) c.wantKey = true; }
     else if (m.t === 'skipped' || m.t === 'viewerslow') post(m);
   };
@@ -283,17 +287,19 @@ function head(d, kind, flags, lane, num, at, infoLen, share) {
 
 // ---- sending the shared sound ----
 let sound = null;
-function startSound(stream) {
+function startSound(stream, bitrate) {
   stopSound();
   const me = sound = { reader: stream.getReader(), enc: null, num: 0, share: shares = (shares + 1) % 65536, base: null };
-  const info = new TextEncoder().encode(JSON.stringify({ codec: 'opus', rate: 48000, ch: 2 }));
+  const kind = voice ? VOICE : SOUND;
+  const info = new TextEncoder().encode(JSON.stringify({ codec: 'opus', rate: 48000, ch: voice ? 1 : 2 }));
   me.enc = new AudioEncoder({
     output: (c) => {
       const buf = new ArrayBuffer(HEAD + info.length + c.byteLength), d = new DataView(buf), at = c.timestamp / 1000;
-      head(d, SOUND, KEY, 0, me.num++, at, info.length, me.share);
+      head(d, kind, KEY, 0, me.num++, at, info.length, me.share);
       new Uint8Array(buf, HEAD).set(info);
       c.copyTo(new Uint8Array(buf, HEAD + info.length));
-      push(buf, at, false, SOUND);
+      if (!voice) push(buf, at, false, SOUND);
+      else if (open && to.length && ws.bufferedAmount < 16384) ws.send(buf);
     },
     error: () => {},
   });
@@ -305,14 +311,14 @@ function startSound(stream) {
       if (me !== sound || offset == null || me.enc.state === 'closed') { a.close(); if (me !== sound) return; continue; }
       if (a.sampleRate !== rate) {
         rate = a.sampleRate;
-        me.enc.configure({ codec: 'opus', sampleRate: rate, numberOfChannels: a.numberOfChannels, bitrate: 192000 });
+        me.enc.configure({ codec: 'opus', sampleRate: rate, numberOfChannels: voice ? 1 : a.numberOfChannels, bitrate: bitrate || 192000 });
       }
       // The sound card's own spacing, moved onto the server's clock once.
       const t = serverNow() * 1000;
       if (me.base == null || Math.abs(a.timestamp + me.base - t) > 150000) me.base = t - a.timestamp;
-      const size = a.allocationSize({ planeIndex: 0, format: 'f32-planar' }) / 4, all = new Float32Array(size * a.numberOfChannels);
-      for (let i = 0; i < a.numberOfChannels; i++) a.copyTo(all.subarray(i * size, (i + 1) * size), { planeIndex: i, format: 'f32-planar' });
-      me.enc.encode(new AudioData({ format: 'f32-planar', sampleRate: rate, numberOfFrames: a.numberOfFrames, numberOfChannels: a.numberOfChannels, timestamp: Math.round(a.timestamp + me.base), data: all }));
+      const size = a.allocationSize({ planeIndex: 0, format: 'f32-planar' }) / 4, chans = voice ? 1 : a.numberOfChannels, all = new Float32Array(size * chans);
+      for (let i = 0; i < chans; i++) a.copyTo(all.subarray(i * size, (i + 1) * size), { planeIndex: i, format: 'f32-planar' });
+      me.enc.encode(new AudioData({ format: 'f32-planar', sampleRate: rate, numberOfFrames: a.numberOfFrames, numberOfChannels: chans, timestamp: Math.round(a.timestamp + me.base), data: all }));
       a.close();
     }
   })();
@@ -335,6 +341,7 @@ function onBinary(buf) {
   const a = new ArrayBuffer(9), ad = new DataView(a);
   ad.setUint8(0, ACK); ad.setFloat64(1, got, true);
   ws.send(a);
+  if (voice) return onVoice(d, buf);
   if (offset == null) return;
   const kind = d.getUint8(1), uid = d.getUint32(4, true), k = uid + '|' + (kind === CAMERA ? 'cam' : 'screen');
   let s = shows.get(k);
@@ -343,6 +350,26 @@ function onBinary(buf) {
   const item = { kind, flags: d.getUint8(2), lane: d.getUint8(3), num: d.getUint32(8, true), at: d.getFloat64(12, true), share: d.getUint16(22, true),
     info: il ? JSON.parse(new TextDecoder().decode(new Uint8Array(buf, HEAD, il))) : null, data: new Uint8Array(buf, HEAD + il), size: buf.byteLength };
   if (kind === SOUND) s.hearFrame(item); else s.take(item);
+}
+
+const voices = new Map(); // uid -> decoder
+function onVoice(d, buf) {
+  const uid = d.getUint32(4, true);
+  let dec = voices.get(uid);
+  if (!dec || dec.state === 'closed') {
+    dec = new AudioDecoder({
+      output: (a) => {
+        const x = new Float32Array(a.numberOfFrames);
+        a.copyTo(x, { planeIndex: 0, format: 'f32-planar' });
+        post({ t: 'voice', uid, x, rate: a.sampleRate }, [x.buffer]);
+        a.close();
+      },
+      error: () => voices.delete(uid),
+    });
+    dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
+    voices.set(uid, dec);
+  }
+  dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: d.getFloat64(12, true) * 1000, data: new Uint8Array(buf, HEAD + d.getUint16(20, true)) }));
 }
 
 class Show {
@@ -525,7 +552,8 @@ setInterval(() => {
 
 self.onmessage = (e) => {
   const m = e.data;
-  if (m.t === 'open') { url = m.url; key = m.key; direct = m.direct; connect(); }
+  if (m.t === 'open') { url = m.url; key = m.key; direct = m.direct; voice = !!m.voice; connect(); }
+  else if (m.t === 'to') { to = m.users; tell({ t: 'to', users: to }); }
   else if (m.t === 'send') {
     const old = casts.get(m.kind);
     if (old) old.stop();
@@ -535,7 +563,7 @@ self.onmessage = (e) => {
   } else if (m.t === 'fps') { const c = casts.get(m.kind); if (c && c.fps !== m.fps) { c.fps = m.fps; c.lanes = 0; c.reset(); } }
   else if (m.t === 'frame') { const c = casts.get(m.kind); if (c) c.feed(m.frame); else m.frame.close(); }
   else if (m.t === 'unsend') { const c = casts.get(m.kind); if (c) c.stop(); }
-  else if (m.t === 'sendsound') startSound(m.readable);
+  else if (m.t === 'sendsound') startSound(m.readable, m.bitrate);
   else if (m.t === 'unsendsound') stopSound();
   else if (m.t === 'out') { const s = shows.get(m.k); if (s) s.writer = m.writable.getWriter(); }
   else if (m.t === 'unshow') { const s = shows.get(m.k); if (s) { s.stop(); shows.delete(m.k); } }

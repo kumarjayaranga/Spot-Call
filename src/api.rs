@@ -100,17 +100,20 @@ fn auth(app: &App, h: &HeaderMap) -> Option<User> {
     app.user_from_token(bearer(h)?)
 }
 
+// The invite page asks this from another site, to see whether the server is
+// there; nothing here is secret.
 async fn info(State(app): S) -> Response {
     let https = if app.https_on { app.cfg.https_port } else { None };
-    Json(json!({
+    let open = [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
+    let info = Json(json!({
         "app": "ma-servers",
         "version": VERSION,
         "name": *app.name.read().unwrap(),
         "setup": app.users.read().unwrap().is_empty(),
         "https_port": https,
         "max_upload_mb": app.cfg.max_upload_mb,
-    }))
-    .into_response()
+    }));
+    (open, info).into_response()
 }
 
 // ---- accounts -------------------------------------------------------------

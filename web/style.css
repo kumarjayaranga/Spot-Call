@@ -517,3 +517,9 @@ input.vol::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radiu
 /* screen share sound section in the volume popover */
 .pop-sec { display: flex; align-items: center; gap: 7px; margin: 4px 0 8px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; color: var(--muted); }
 #onlyVideo[aria-pressed="true"] { color: #111; background: #f2f2f4; }
+
+/* A closed part of a dialog. */
+details.more { margin-top: 14px; }
+details.more summary { cursor: pointer; width: max-content; color: var(--muted); font-size: 13px; }
+details.more summary:hover { color: var(--text); }
+details.more p { margin: 12px 0 6px; }

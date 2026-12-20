@@ -2,7 +2,8 @@
 //!
 //!   spot-server [--port 7777] [--https-port 7443 | --no-https]
 //!             [--data ./data] [--max-upload-mb 25] [--ice url,url | --no-ice]
-//!             [--internet]   people on other networks can join with an invite code
+//!             [--internet]   people on other networks can join with an invite link
+//!             [--no-browsers]   ...but only in the Spot program, not in a web browser
 
 use ma_core::Config;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--no-https" => cfg.https_port = None,
             "--internet" => cfg.internet = true,
+            "--no-browsers" => cfg.browsers = false,
             "--data" => cfg.data_dir = PathBuf::from(value("a folder")?),
             "--max-upload-mb" => {
                 cfg.max_upload_mb = value("a number")?.parse().map_err(|_| "bad --max-upload-mb")?
@@ -30,7 +32,7 @@ fn parse_args() -> Result<Config, String> {
             "--web" => cfg.web_dir = Some(PathBuf::from(value("a folder")?)),
             "--help" | "-h" => {
                 println!(
-                    "Spot {}\n\nUsage: spot-server [--port 7777] [--https-port 7443 | --no-https]\n                 [--data ./data] [--max-upload-mb 25] [--ice url,url | --no-ice]\n                 [--internet]\n\n--internet lets people on other networks join with an invite code.",
+                    "Spot {}\n\nUsage: spot-server [--port 7777] [--https-port 7443 | --no-https]\n                 [--data ./data] [--max-upload-mb 25] [--ice url,url | --no-ice]\n                 [--internet [--no-browsers]]\n\n--internet lets people on other networks join with an invite link, in Spot\nor in a web browser (through Cloudflare). --no-browsers turns the latter off.",
                     ma_core::VERSION
                 );
                 std::process::exit(0);

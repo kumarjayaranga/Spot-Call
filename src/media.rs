@@ -33,9 +33,10 @@ const ACK: u8 = 2;
 const HEAD: usize = 24;
 const KEY: u8 = 1;
 
-/// Kinds: 1 camera, 2 screen, 3 the screen's sound.
+/// Kinds: 1 camera, 2 screen, 3 the screen's sound, 4 voice.
 const CAMERA: u8 = 1;
 const SOUND: u8 = 3;
+const VOICE: u8 = 4;
 
 /// One 4K picture at the highest quality stays well below this.
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -46,16 +47,28 @@ const MAX_QUEUE: usize = 160 * 1024 * 1024;
 /// connection carries, so that the rest waits here, where it can be skipped.
 const MIN_FLIGHT: u64 = 512 * 1024;
 const MAX_FLIGHT: u64 = 24 * 1024 * 1024;
+/// Voice has a connection of its own, so that it never waits behind video,
+/// and is live: what could not be sent in time is left out.
+const VOICE_FLIGHT: u64 = 32 * 1024;
+const VOICE_OLD_MS: f64 = 500.0;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum In {
     /// First message: the key from the main connection's `ready`.
-    Open { key: String },
+    Open {
+        key: String,
+        /// This connection is for voice, for people whose PCs cannot reach
+        /// each other directly.
+        #[serde(default)]
+        voice: bool,
+    },
     /// Asks for this server's time.
     Clock { c: f64 },
     /// Whether the call view is open. Closed, only sound is sent.
     View { on: bool },
+    /// Who needs this person's voice through the host.
+    To { users: HashSet<u64> },
 }
 
 struct Item {
@@ -86,6 +99,7 @@ struct Out {
     /// (when, acked by then), for the last few seconds.
     marks: VecDeque<(Instant, u64)>,
     flight: u64,
+    to: HashSet<u64>,
     closed: bool,
 }
 
@@ -100,14 +114,16 @@ enum Push {
 /// One person's media connection.
 pub struct Peer {
     uid: u64,
+    voice: bool,
     out: Mutex<Out>,
     wake: Notify,
 }
 
 impl Peer {
-    fn new(uid: u64) -> Self {
+    fn new(uid: u64, voice: bool) -> Self {
         Peer {
             uid,
+            voice,
             out: Mutex::new(Out {
                 control: VecDeque::new(),
                 queues: HashMap::new(),
@@ -115,7 +131,8 @@ impl Peer {
                 sent: 0,
                 acked: 0,
                 marks: VecDeque::new(),
-                flight: MIN_FLIGHT,
+                flight: if voice { VOICE_FLIGHT } else { MIN_FLIGHT },
+                to: HashSet::new(),
                 closed: false,
             }),
             wake: Notify::new(),
@@ -153,7 +170,7 @@ impl Peer {
         }
         let (t0, a0) = o.marks[0];
         let secs = now.duration_since(t0).as_secs_f64();
-        if secs > 0.2 {
+        if secs > 0.2 && !self.voice {
             let rate = ((acked - a0) as f64 / secs) as u64;
             // Only a busy connection shows how much it can carry; a quiet
             // one keeps what was found before.
@@ -193,6 +210,17 @@ impl Peer {
 
     /// Adds a frame for this viewer.
     fn push(&self, from: u64, kind: u8, key: bool, at: f64, data: &Arc<Vec<u8>>) -> Push {
+        if kind == VOICE {
+            let mut o = self.out.lock().unwrap();
+            let q = o.queues.entry((from, false)).or_default();
+            let old = util::now_ms() as f64 - VOICE_OLD_MS;
+            q.items.retain(|i| i.at > old);
+            q.items.push_back(Item { data: data.clone(), at, key: false, video: false });
+            q.bytes = q.items.iter().map(|i| i.data.len()).sum();
+            drop(o);
+            self.wake.notify_one();
+            return Push::Ok;
+        }
         let video = kind != SOUND;
         let mut skipped = 0.0;
         let mut guard = self.out.lock().unwrap();
@@ -253,9 +281,9 @@ pub async fn handler(ws: WebSocketUpgrade, State(app): State<Arc<App>>) -> Respo
 
 async fn run(socket: WebSocket, app: Arc<App>) {
     let (mut sink, mut stream) = socket.split();
-    let key = match timeout(Duration::from_secs(15), stream.next()).await {
+    let (key, voice) = match timeout(Duration::from_secs(15), stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<In>(&t) {
-            Ok(In::Open { key }) => key,
+            Ok(In::Open { key, voice }) => (key, voice),
             _ => return,
         },
         _ => return,
@@ -266,8 +294,8 @@ async fn run(socket: WebSocket, app: Arc<App>) {
         let _ = sink.close().await;
         return;
     };
-    let me = Arc::new(Peer::new(uid));
-    if let Some(old) = app.media.lock().unwrap().insert(conn, me.clone()) {
+    let me = Arc::new(Peer::new(uid, voice));
+    if let Some(old) = app.media.lock().unwrap().insert((conn, voice), me.clone()) {
         old.close();
     }
     me.tell(json!({ "t": "opened" }));
@@ -302,6 +330,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
                     }
                     me.tell(json!({ "t": "clock", "c": c, "s": util::now_ms() }));
                 }
+                Ok(In::To { users }) => me.out.lock().unwrap().to = users,
                 Ok(In::View { on }) => {
                     let mut o = me.out.lock().unwrap();
                     o.view = on;
@@ -335,8 +364,8 @@ async fn run(socket: WebSocket, app: Arc<App>) {
     me.close();
     let _ = timeout(Duration::from_secs(2), out).await;
     let mut m = app.media.lock().unwrap();
-    if m.get(&conn).is_some_and(|p| Arc::ptr_eq(p, &me)) {
-        m.remove(&conn);
+    if m.get(&(conn, voice)).is_some_and(|p| Arc::ptr_eq(p, &me)) {
+        m.remove(&(conn, voice));
     }
 }
 
@@ -346,7 +375,7 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
     let at = f64::from_le_bytes(b[12..20].try_into().unwrap());
     // A wrong time would make every viewer jump, or wait for ever.
     let now = util::now_ms() as f64;
-    if !(CAMERA..=SOUND).contains(&kind) || !at.is_finite() || at > now + 5_000.0 || at < now - 120_000.0 {
+    if !(CAMERA..=VOICE).contains(&kind) || (kind == VOICE) != me.voice || !at.is_finite() || at > now + 5_000.0 || at < now - 120_000.0 {
         return;
     }
     b[4..8].copy_from_slice(&(me.uid as u32).to_le_bytes());
@@ -354,14 +383,18 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
         let v = app.voice.lock().unwrap();
         let Some(mine) = v.get(&me.uid).filter(|s| s.conn == conn) else { return };
         let ch = mine.channel;
-        v.iter().filter(|(u, s)| **u != me.uid && s.channel == ch).map(|(_, s)| s.conn).collect()
+        let only = me.voice.then(|| me.out.lock().unwrap().to.clone());
+        v.iter()
+            .filter(|(u, s)| **u != me.uid && s.channel == ch && only.as_ref().is_none_or(|t| t.contains(u)))
+            .map(|(_, s)| s.conn)
+            .collect()
     };
-    if kind == SOUND && app.smuted.lock().unwrap().contains(&me.uid) {
+    if (kind == SOUND || kind == VOICE) && app.smuted.lock().unwrap().contains(&me.uid) {
         return;
     }
     let peers: Vec<Arc<Peer>> = {
         let m = app.media.lock().unwrap();
-        to.iter().filter_map(|c| m.get(c).cloned()).collect()
+        to.iter().filter_map(|c| m.get(&(*c, me.voice)).cloned()).collect()
     };
     let data = Arc::new(b);
     let mut want = false;
@@ -385,7 +418,7 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
 pub fn tidy(app: &App) {
     let voice = app.voice.lock().unwrap().clone();
     let live: HashSet<u64> = app.conns.lock().unwrap().keys().copied().collect();
-    let peers: Vec<(u64, Arc<Peer>)> = app.media.lock().unwrap().iter().map(|(c, p)| (*c, p.clone())).collect();
+    let peers: Vec<(u64, Arc<Peer>)> = app.media.lock().unwrap().iter().map(|((c, _), p)| (*c, p.clone())).collect();
     for (conn, p) in peers {
         if !live.contains(&conn) {
             p.close();

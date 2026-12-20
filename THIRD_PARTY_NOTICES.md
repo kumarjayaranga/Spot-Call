@@ -252,3 +252,7 @@ Licensed under the Apache License, Version 2.0: https://www.apache.org/licenses/
 
    END OF TERMS AND CONDITIONS
 ```
+
+## cloudflared (cloudflare/cloudflared), Apache-2.0
+
+Not part of Spot's files. While hosting with joining over the internet on, Spot for Windows downloads version 2026.12.2 of this program unchanged from its makers' [release page](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) and runs it, so people can join in a web browser. Copyright Cloudflare, Inc. [Licence](https://github.com/cloudflare/cloudflared/blob/master/LICENSE). Using its free tunnels falls under [Cloudflare's terms](https://www.cloudflare.com/website-terms/) and [privacy policy](https://www.cloudflare.com/privacypolicy/).
