@@ -95,6 +95,10 @@ pub struct App {
     pub name: RwLock<String>,
     /// Salt and hash of the invite password, when new people need one.
     pub invite_lock: RwLock<Option<(String, String)>>,
+    /// The changeable part of the invite link. New people need the current
+    /// one; empty until the owner asks for a new link for the first time.
+    /// The rest of the link is the host's address, which members keep using.
+    pub invite_key: RwLock<String>,
     pub conns: Mutex<HashMap<u64, Conn>>,
     pub voice: Mutex<HashMap<u64, Voice>>,
     /// Media connections, by the main connection they belong to and whether
@@ -374,19 +378,29 @@ impl App {
         }
     }
 
-    /// What everyone may know about the server.
+    /// What every member may know about the server.
     pub fn server_json(&self) -> serde_json::Value {
-        json!({ "t": "server", "name": *self.name.read().unwrap(), "locked": self.invite_lock.read().unwrap().is_some() })
+        json!({ "t": "server", "name": *self.name.read().unwrap(), "locked": self.invite_lock.read().unwrap().is_some(),
+            "invite": self.invite(), "invite_key": *self.invite_key.read().unwrap() })
     }
 
     /// The code people type to join from another network.
-    pub fn invite(&self) -> Option<&str> {
-        self.internet.as_ref().map(|h| h.code())
+    pub fn invite(&self) -> Option<String> {
+        let code = self.internet.as_ref()?.code();
+        let key = self.invite_key.read().unwrap();
+        Some(if key.is_empty() { code.to_string() } else { format!("{code}-{key}") })
     }
 
-    /// Addresses to share with people who want to join.
+    /// The address to share with people on the same network who want to join.
     pub fn lan_url(&self) -> Option<String> {
-        util::lan_ip().map(|ip| format!("http://{ip}:{}", self.cfg.port))
+        util::lan_ip().map(|ip| format!("http://{ip}:{}{}", self.cfg.port, self.join_part()))
+    }
+
+    /// What an address needs at its end for new people to make an account:
+    /// nothing until the owner makes a new invite link.
+    pub fn join_part(&self) -> String {
+        let key = self.invite_key.read().unwrap();
+        if key.is_empty() { String::new() } else { format!("/#join={key}") }
     }
 
     pub fn local_url(&self) -> String {
@@ -416,6 +430,8 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
 
     // "salt:hash", or empty when it was taken away.
     let invite_lock = store.meta_get("invite_lock")?.and_then(|v| v.split_once(':').map(|(s, h)| (s.to_string(), h.to_string())));
+
+    let invite_key = store.meta_get("invite_key")?.unwrap_or_default();
 
     // Bind before building state so a busy port is reported to the caller.
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), cfg.port))
@@ -463,6 +479,7 @@ pub async fn start(cfg: Config) -> Res<Arc<App>> {
         channels: RwLock::new(channels),
         name: RwLock::new(name),
         invite_lock: RwLock::new(invite_lock),
+        invite_key: RwLock::new(invite_key),
         conns: Mutex::new(HashMap::new()),
         voice: Mutex::new(HashMap::new()),
         media: Mutex::new(HashMap::new()),

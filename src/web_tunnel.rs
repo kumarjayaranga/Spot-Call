@@ -7,7 +7,7 @@
 //! No account is needed. The address changes at every start, so Spot
 //! publishes the current one in the signed DNS record iroh keeps for the
 //! host's key; the invite page looks it up there. The invite link itself
-//! never changes.
+//! stays the same.
 //!
 //! Cloudflare ends the encryption at its servers, so unlike the invite-code
 //! tunnel it could read what browser guests send and receive.

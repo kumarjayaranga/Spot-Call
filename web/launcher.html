@@ -108,7 +108,7 @@
     <div id="hostOn" style="display:contents" hidden>
       <div class="live">Your server is running</div>
       <div id="inviteBox" style="display:contents">
-        <p>Send your friends the invite link. It works on any network, with or without Spot installed, and never changes.</p>
+        <p>Send your friends the invite link. It works on any network, with or without Spot installed.</p>
         <div class="addr" id="invite"></div>
         <div class="row"><button class="btn primary" id="copyBtn" type="button">Copy invite link</button><button class="btn" id="copyCodeBtn" type="button">Copy code</button><span class="fine" id="netState" style="color:var(--muted)"></span></div>
       </div>
@@ -136,6 +136,8 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const post = (obj) => window.ipc.postMessage(JSON.stringify(obj));
+// The code goes after "#", so it is never sent to the web server.
+const LINK = 'https://kumarjayaranga.github.io/Spot-Call/join/#';
 let busy = false;
 
 // The program calls this with its current state.
@@ -150,7 +152,10 @@ window.maState = (s) => {
   $('hostBtn').textContent = s.busy === 'host' ? 'Starting…' : 'Start hosting';
   $('hostAddr').textContent = (s.lan || ('http://127.0.0.1:' + s.port)).replace('http://', '');
   $('inviteBox').hidden = !s.invite;
-  $('invite').textContent = s.invite || '';
+  // After "New link", Spot 0.7.1 and older can read the link but not the code.
+  const changed = (s.invite || '').split('-').length > 2;
+  $('invite').textContent = (changed ? LINK : '') + (s.invite || '');
+  $('copyCodeBtn').hidden = changed;
   $('netState').textContent = s.online === true ? 'Ready: friends can join now.'
     : s.online === false ? 'No internet connection yet. Friends can join once this PC is online.' : 'Connecting…';
   $('internet').checked = s.internet;
@@ -235,8 +240,7 @@ async function copyOut(text, btn, label) {
   btn.textContent = 'Copied';
   setTimeout(() => { btn.textContent = label; }, 1600);
 }
-// The code goes after "#", so it is never sent to the web server.
-$('copyBtn').onclick = () => copyOut('https://kumarjayaranga.github.io/Spot-Call/join/#' + $('invite').textContent, $('copyBtn'), 'Copy invite link');
+$('copyBtn').onclick = () => copyOut(LINK + $('invite').textContent.replace(LINK, ''), $('copyBtn'), 'Copy invite link');
 $('copyCodeBtn').onclick = () => copyOut($('invite').textContent, $('copyCodeBtn'), 'Copy code');
 $('joinForm').onsubmit = (e) => {
   e.preventDefault();

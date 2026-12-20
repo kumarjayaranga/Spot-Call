@@ -289,6 +289,7 @@ fn ready(app: &App, me: &User, addr: SocketAddr, media: &str) -> Value {
         "port": app.cfg.port,
         "lan_ip": util::lan_ip().map(|ip| ip.to_string()),
         "invite": app.invite(),
+        "invite_key": *app.invite_key.read().unwrap(),
     })
 }
 

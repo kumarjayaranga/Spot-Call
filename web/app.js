@@ -482,6 +482,10 @@ function rtcConfig() {
 
 // ---- sign in ----------------------------------------------------------------
 let authMode = 'login', authLocked = false, authMaker = null;
+// The changeable part of an invite link: this server may ask new people for it.
+let authLinked = false, linkKey = '';
+const keyIn = (text) => (/[-=]([0-9a-f]{24})(?![0-9a-z])/i.exec(text) || ['', ''])[1].toLowerCase();
+const readHash = () => { if (location.hash.startsWith('#join')) linkKey = keyIn(location.hash) || linkKey; };
 function setAuthMode(mode) {
   if (mode !== authMode) {
     // A made-up password belongs to a new account, and must not stay unseen.
@@ -492,6 +496,7 @@ function setAuthMode(mode) {
   $('#tabLogin').classList.toggle('on', mode === 'login');
   $('#tabRegister').classList.toggle('on', mode === 'register');
   $('#authInviteRow').hidden = !(authLocked && mode === 'register');
+  $('#authLinkRow').hidden = !(authLinked && !linkKey && mode === 'register');
   $('#authPass').autocomplete = mode === 'register' ? 'new-password' : 'current-password';
   authMaker.make.hidden = mode !== 'register';
   $('#authGo').textContent = mode === 'register' ? 'Create account' : 'Sign in';
@@ -510,12 +515,13 @@ async function showAuth() {
     $('#authServer').textContent = info.name === 'Spot' ? '' : info.name;
     $('#authServer').hidden = info.name === 'Spot';
     setup = info.setup;
-    authLocked = !!info.locked;
+    authLocked = !!info.locked; authLinked = !!info.link;
   } catch { /* the form still works; errors show on submit */ }
   const hint = $('#authHint');
   hint.hidden = !setup;
   if (setup) hint.textContent = 'This server is new. The first account has to be made on the host PC, and it becomes the owner.';
-  setAuthMode(setup || location.hash === '#join' ? 'register' : 'login');
+  readHash();
+  setAuthMode(setup || location.hash.startsWith('#join') ? 'register' : 'login');
   $('#authName').focus();
 }
 
@@ -528,7 +534,13 @@ async function submitAuth(e) {
     const body = { name: $('#authName').value, password: $('#authPass').value };
     if (authMode === 'register') {
       // It may have been set after this page was opened.
-      authLocked = !!(await api('/api/info')).locked;
+      const info = await api('/api/info');
+      authLocked = !!info.locked; authLinked = !!info.link;
+      if (authLinked) {
+        if (!$('#authLinkRow').hidden) linkKey = keyIn($('#authLink').value);
+        if (!linkKey) { setAuthMode('register'); $('#authLink').focus(); throw new Error('Paste the current invite link first.'); }
+        body.link = linkKey;
+      }
       if (authLocked && $('#authInviteRow').hidden) { setAuthMode('register'); $('#authInvite').focus(); throw new Error('This server now asks for an invite password.'); }
       $('#authInviteRow').hidden = !authLocked;
       if (authLocked) body.invite = $('#authInvite').value;
@@ -540,6 +552,8 @@ async function submitAuth(e) {
     if (location.hash) history.replaceState(null, '', location.pathname);
     connect();
   } catch (ex) {
+    // Replaced since: ask for the new one here.
+    if (/invite link no longer/.test(ex.message)) { linkKey = ''; $('#authLink').value = ''; setAuthMode('register'); $('#authLink').focus(); }
     err.textContent = ex.message; err.hidden = false;
   }
   btn.disabled = false;
@@ -615,7 +629,8 @@ const ON = {
     S.channels = m.channels; S.last = {};
     for (const [k, v] of Object.entries(m.last)) S.last[k] = v;
     S.voice = m.voice; S.ice = m.ice || []; S.turn = m.turn || null; S.media = m.media;
-    S.maxUpload = m.max_upload_mb; S.httpsPort = m.https_port; S.port = m.port; S.lanIp = m.lan_ip; S.invite = m.invite;
+    S.maxUpload = m.max_upload_mb; S.httpsPort = m.https_port; S.port = m.port; S.lanIp = m.lan_ip; S.invite = m.invite; S.inviteKey = m.invite_key || '';
+    if (location.hash.startsWith('#join')) history.replaceState(null, '', location.pathname);
     S.read = LS.get('read.' + S.me, {});
     S.msgs.clear(); S.mentionRe = null;
     clearInterval(S.pingTimer);
@@ -707,7 +722,7 @@ const ON = {
     const cache = S.msgs.get(S.cur);
     if (!cache || !cache.loaded) loadHistory(S.cur, false);
   },
-  server(m) { S.server.name = m.name; S.server.locked = m.locked; renderServer(); },
+  server(m) { S.server.name = m.name; S.server.locked = m.locked; S.invite = m.invite; S.inviteKey = m.invite_key || ''; renderServer(); },
 
   voice(m) {
     const before = new Set(S.voice.filter((v) => v.channel === V.channel).map((v) => v.user));
@@ -1496,7 +1511,7 @@ function pickSuggest(i) {
 // sent to the web server.
 const invitePage = (code) => 'https://kumarjayaranga.github.io/Spot-Call/join/#' + code;
 // This server's address on its own network.
-const lanLink = () => (S.lanIp ? 'http://' + S.lanIp + ':' + S.port : location.origin) + '/#join';
+const lanLink = () => (S.lanIp ? 'http://' + S.lanIp + ':' + S.port : location.origin) + '/#join' + (S.inviteKey && '=' + S.inviteKey);
 
 function serverDialog() {
   dialog(S.server.name, (body, close) => {
@@ -1509,16 +1524,26 @@ function serverDialog() {
       copyRow(S.invite ? invitePage(S.invite) : lanLink(), 'Invite link', true),
       h('p', null, S.invite ? 'Send this link to a friend. It works on any network, with or without Spot installed.'
         : 'Send this link to someone on the same Wi-Fi. Joining over the internet is off.'));
-    if (isOwner) body.append(inviteLock(S.server.locked));
+    if (isOwner) {
+      body.append(h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => confirmBox('Make a new invite link?',
+        'Nobody can create an account with the old link any more. Members stay, and sign in as before. Every member can see the new link, so ban unwanted people first.',
+        'Make new link', async () => {
+          try { const d = await api('/api/invite-link', {}); S.invite = d.invite; S.inviteKey = d.invite_key; } catch (ex) { return toast(ex.message, true); }
+          close(); serverDialog();
+          toast('New invite link made. The old one no longer works for new people.');
+        }) }, icon('refresh', 14), 'New link')));
+      body.append(inviteLock(S.server.locked));
+    }
     else if (S.server.locked) body.append(h('p', null, 'New people also need the invite password. Ask the owner for it.'));
     const more = h('details', { class: 'more' }, h('summary', null, 'Advanced'));
     if (S.invite) {
-      more.append(h('p', null, 'Invite code, to paste into Join in Spot:'), copyRow(S.invite, 'Invite code'),
-        h('p', null, 'Address on the same Wi-Fi, for Spot or a web browser:'), copyRow(lanLink(), 'Address'));
+      // Spot 0.7.1 and older cannot read a code with the changeable part; they can read the link.
+      if (!S.inviteKey) more.append(h('p', null, 'Invite code, to paste into Join in Spot:'), copyRow(S.invite, 'Invite code'));
+      more.append(h('p', null, 'Address on the same Wi-Fi, for Spot or a web browser:'), copyRow(lanLink(), 'Address'));
     }
     if (S.httpsPort && S.lanIp) {
       more.append(h('p', null, 'Address for voice in a web browser on the same Wi-Fi. It shows a certificate warning once, because this PC makes the certificate:'),
-        copyRow('https://' + S.lanIp + ':' + S.httpsPort, 'Address'));
+        copyRow('https://' + S.lanIp + ':' + S.httpsPort + (S.inviteKey && '/#join=' + S.inviteKey), 'Address'));
     }
     if (more.children.length > 1) body.append(more);
     if (isOwner) {
@@ -3834,6 +3859,12 @@ function wire() {
     else if (V.stage && V.focus && !document.fullscreenElement) toggleFocus(V.focus);
   });
   document.addEventListener('fullscreenchange', fullChanged);
+  // Another invite link for this server was opened while its page is shown.
+  window.addEventListener('hashchange', () => {
+    if (!location.hash.startsWith('#join')) return;
+    readHash();
+    if ($('#auth').hidden) history.replaceState(null, '', location.pathname); else setAuthMode('register');
+  });
   // The limits of a zoomed picture follow its size.
   window.addEventListener('resize', () => { for (const t of V.tiles.values()) if (t.z.s > 1) setZoom(t, t.z.s, t.z.x, t.z.y); });
 

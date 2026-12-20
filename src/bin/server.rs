@@ -69,13 +69,12 @@ async fn main() {
         println!("  On your network   {url}");
         if app.https_on {
             if let (Some(ip), Some(p)) = (ma_core::util::lan_ip(), app.cfg.https_port) {
-                println!("  With voice (HTTPS) https://{ip}:{p}");
+                println!("  With voice (HTTPS) https://{ip}:{p}{}", app.join_part());
             }
         }
     }
     if let Some(code) = app.invite() {
-        println!("  From anywhere     invite code (paste into Join in Spot):");
-        println!("                    {code}");
+        println!("  From anywhere     https://kumarjayaranga.github.io/Spot-Call/join/#{code}");
     }
     println!("  Data folder       {}", app.cfg.data_dir.display());
     println!();
@@ -84,7 +83,11 @@ async fn main() {
         println!("  No accounts yet. Create the owner account on this PC at {}", app.local_url());
         println!("  first; until then nobody else can sign up.");
     }
-    println!("  Anyone who can open the address can create an account.");
+    if app.join_part().is_empty() {
+        println!("  Anyone who can open the address can create an account.");
+    } else {
+        println!("  New people need the whole address or link above to create an account.");
+    }
     println!("  The first account, made on this PC, becomes the owner.");
     println!("  Press Ctrl+C to stop.");
     println!();

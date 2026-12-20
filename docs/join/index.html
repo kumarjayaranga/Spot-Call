@@ -83,7 +83,8 @@
 const $ = (id) => document.getElementById(id);
 const windows = /Windows NT/i.test(navigator.userAgent);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-let code = '';
+// The code: the host's address, and the part that changes with a new link.
+let code = '', host = '', key = '';
 let first = true;
 function view(id) {
   for (const s of ['opening', 'choose', 'broken']) $(s).hidden = s !== id;
@@ -96,9 +97,10 @@ function start() {
   let raw = location.hash.slice(1);
   try { raw = decodeURIComponent(raw); } catch { /* a broken % sequence: use it as it is */ }
   raw = raw.trim().toLowerCase();
-  const m = raw.match(/(?:^|[^a-z0-9])(?:spot|ma)-([0-9a-f]{64})(?![0-9a-f])/);
+  const m = raw.match(/(?:^|[^a-z0-9])(?:spot|ma)-([0-9a-f]{64})(?![0-9a-f])(?:-([0-9a-f]{24})(?![0-9a-z]))?/);
   if (!m) return view('broken');
-  code = 'spot-' + m[1];
+  host = m[1]; key = m[2] || '';
+  code = 'spot-' + host + (key && '-' + key);
   $('webNote').hidden = $('steps').hidden = true;
   // Spot is a Windows program; anywhere else the browser is the way in.
   $('getBtn').hidden = $('again').hidden = !windows;
@@ -150,7 +152,7 @@ async function ask(url, ms, headers) {
 // What the record says: the web address, '' when the host has none, null
 // when there is no record at all.
 async function lookUp() {
-  const q = '?type=TXT&name=' + recordName(code.slice(5)), json = { accept: 'application/dns-json' };
+  const q = '?type=TXT&name=' + recordName(host), json = { accept: 'application/dns-json' };
   // The service that keeps the records first: others can have an old copy.
   let answers = [await ask('https://dns.iroh.link/dns-query' + q, 6000, json)];
   if (!answers[0]) answers = await Promise.all(['https://dns.google/resolve', 'https://cloudflare-dns.com/dns-query'].map((u) => ask(u + q, 6000, json)));
@@ -178,7 +180,7 @@ async function joinWeb() {
     const at = await lookUp();
     if (at !== null) found = at;
     const info = at && await ask(at + '/api/info', 8000);
-    if (info && info.app === 'ma-servers') { label.textContent = 'Joining…'; location.href = at + '/#join'; await sleep(8000); return ready(); }
+    if (info && info.app === 'ma-servers') { label.textContent = 'Joining…'; location.href = at + '/#join' + (key && '=' + key); await sleep(8000); return ready(); }
   }
   ready();
   note.textContent = found === '' ? 'This server cannot be joined in a browser right now. Your friend\'s Spot may be closed, still starting, or an older version. Ask them to open or update Spot, then try again.'

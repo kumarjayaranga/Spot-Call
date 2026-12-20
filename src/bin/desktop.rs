@@ -842,8 +842,9 @@ impl Shell {
     fn navigate(&mut self, url: &str) {
         {
             let mut s = self.shared.lock().unwrap();
-            if !is_launcher(url) && !s.allowed.iter().any(|o| o == url) {
-                s.allowed.push(url.to_string());
+            let page = url.split('#').next().unwrap_or(url);
+            if !is_launcher(url) && !s.allowed.iter().any(|o| o == page) {
+                s.allowed.push(page.to_string());
             }
             // The old page stays until the new one loads (see `Shared::current`).
             s.current.clear();
@@ -982,7 +983,7 @@ impl Shell {
         if self.busy.is_some() {
             return;
         }
-        let target = match parse_addr(input) {
+        let (target, key) = match parse_addr(input) {
             Ok(v) => v,
             Err(e) => return self.fail(e),
         };
@@ -994,7 +995,7 @@ impl Shell {
         let dialer = self.dialer.clone();
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
-            let result = join(target, relays, ports, dialer, proxy.clone()).await;
+            let result = join(target, key, relays, ports, dialer, proxy.clone()).await;
             let _ = proxy.send_event(Ev::Joined(result));
         });
     }
@@ -1362,21 +1363,29 @@ enum Target {
 }
 
 /// Accepts an invite code ("spot-3f9a…"), "192.168.1.50", "192.168.1.50:7777"
-/// or "http://host:7777/#join".
-fn parse_addr(input: &str) -> Result<Target, String> {
+/// or "http://host:7777/#join". Also returns the changeable part of an
+/// invite link, which the server's page needs for a new account ("" if none).
+fn parse_addr(input: &str) -> Result<(Target, String), String> {
     let s = input.trim();
     if let Some(id) = internet::parse_code(s) {
-        return Ok(Target::Invite(id));
+        return Ok((Target::Invite(id), String::new()));
     }
+    let invited = |code: String| {
+        let (host, key) = internet::split_key(&code);
+        internet::parse_code(host).map(|id| (Target::Invite(id), key.to_string()))
+    };
     // An invite link: https://…/join/#spot-… or spot://join/spot-…
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("spot://") || (lower.starts_with("https://") && lower.contains("/join")) {
         return invite_in(s)
-            .and_then(|c| internet::parse_code(&c))
-            .map(Target::Invite)
+            .and_then(invited)
             .ok_or_else(|| "That invite link is not complete. Copy the whole link.".to_string());
     }
-    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("spot-") || lower.starts_with("ma-") {
+        if let Some(found) = invite_in(s).and_then(invited) {
+            return Ok(found);
+        }
+    }
     // Only a cut-off code; "spot-laptop" is a fine computer name.
     if let Some(rest) = lower.strip_prefix("spot-").or_else(|| lower.strip_prefix("ma-")) {
         if !rest.is_empty() && rest.len() < 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1397,11 +1406,9 @@ fn parse_addr(input: &str) -> Result<Target, String> {
     if !valid {
         return Err("That does not look like an invite code or a server address.".into());
     }
-    if hostport.contains(':') {
-        Ok(Target::Http(hostport.to_string()))
-    } else {
-        Ok(Target::Http(format!("{hostport}:7777")))
-    }
+    let key = lower.split_once("#join=").map(|(_, k)| k.to_string()).filter(|k| key_ok(k)).unwrap_or_default();
+    let hostport = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:7777") };
+    Ok((Target::Http(hostport), key))
 }
 
 /// Ask the address whether it is an MA server and what it is called.
@@ -1479,6 +1486,7 @@ fn relay_listener(
 
 async fn join(
     target: Target,
+    invite_key: String,
     relays: Arc<Mutex<HashMap<String, u16>>>,
     ports: Arc<Mutex<HashMap<String, u16>>>,
     dialer: Arc<Dialer>,
@@ -1527,7 +1535,8 @@ async fn join(
         }
     };
     let name = probe(&format!("127.0.0.1:{port}"), &shown).await?;
-    Ok(Joined { addr: key, name, url: format!("http://127.0.0.1:{port}/") })
+    let hash = if invite_key.is_empty() { String::new() } else { format!("#join={invite_key}") };
+    Ok(Joined { addr: key, name, url: format!("http://127.0.0.1:{port}/{hash}") })
 }
 
 fn open_external(url: &str) {
@@ -1717,8 +1726,14 @@ fn ask_clipboard_invite(f: FirstStart) -> bool {
     f.just_installed && !f.asked_before && !f.told_what_to_do && !f.knows_servers
 }
 
+/// The changeable part of an invite link.
+fn key_ok(k: &str) -> bool {
+    k.len() == internet::INVITE_KEY && k.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Finds a whole invite code ("spot-" and 64 hex digits, or the older
-/// "ma-") in a code, an invite link or any text, in lower case.
+/// "ma-", and the changeable part when there is one) in a code, an invite
+/// link or any text, in lower case.
 fn invite_in(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let b = lower.as_bytes();
@@ -1730,7 +1745,10 @@ fn invite_in(text: &str) -> Option<String> {
             // Not part of a longer word, and exactly 64 digits.
             let clean_start = i == 0 || !b[i - 1].is_ascii_alphanumeric();
             if hex == 64 && clean_start {
-                return Some(format!("spot-{}", &lower[start..start + 64]));
+                let end = start + 64;
+                let key = b[end..].strip_prefix(b"-").map_or(0, |r| r.iter().take_while(|c| c.is_ascii_alphanumeric()).count());
+                let key = lower[end..].get(1..1 + key).filter(|k| key_ok(k)).map(|k| format!("-{k}")).unwrap_or_default();
+                return Some(format!("spot-{}{key}", &lower[start..end]));
             }
             from = start;
         }
@@ -2139,14 +2157,19 @@ fn main() {
                 Ev::JoinLink(code) => {
                     shell.show(target);
                     let at = shell.shared.lock().unwrap().current.clone();
-                    if let Some(app) = shell.host.clone().filter(|a| a.invite().as_deref() == Some(code.as_str())) {
+                    let (server, key) = internet::split_key(&code);
+                    if let Some(app) = shell.host.clone().filter(|a| a.internet.as_ref().is_some_and(|h| h.code() == server)) {
                         // The link of the server hosted here.
                         let own = app.local_url();
                         if origin_of(&at) != origin_of(&own) {
                             shell.navigate(&format!("{own}/"));
                         }
-                    } else if shell.joined.get(origin_of(&at)).is_some_and(|c| *c == code) {
+                    } else if shell.joined.get(origin_of(&at)).is_some_and(|c| *c == server) {
                         // That server is open already; a call in it goes on.
+                        // Someone still without an account needs the new link.
+                        if let (true, Some((webview, _))) = (key_ok(key), &shell.win) {
+                            let _ = webview.evaluate_script(&format!("location.hash='join={key}'"));
+                        }
                     } else if shell.busy.is_some() {
                         confirm_ok(shell.owner(), "Spot is busy right now. Open the invite link again in a moment.");
                     } else {
@@ -2251,7 +2274,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ask_clipboard_invite, invite_in, FirstStart};
+    use super::{ask_clipboard_invite, invite_in, parse_addr, FirstStart, Target};
+    use ma_core::internet::split_key;
 
     #[test]
     fn clipboard_invite_only_right_after_install() {
@@ -2273,6 +2297,23 @@ mod tests {
         assert_eq!(invite_in(&format!("https://kumarjayaranga.github.io/Spot-Call/join/#{code}")), Some(code.clone()));
         assert_eq!(invite_in(&format!("Join me: SPOT-{} !", HEX.to_uppercase())), Some(code.clone()));
         assert_eq!(invite_in(&format!("ma-{HEX}")), Some(code.clone()));
+    }
+
+    #[test]
+    fn links_with_a_changeable_part() {
+        let key = &HEX[..24];
+        let code = format!("spot-{HEX}-{key}");
+        assert_eq!(invite_in(&format!("https://kumarjayaranga.github.io/Spot-Call/join/#{code}")), Some(code.clone()));
+        assert_eq!(invite_in(&format!("spot://join/{}/", code.to_uppercase())), Some(code.clone()));
+        // Not whole, or something else after it: the server is still found.
+        for text in [format!("spot-{HEX}-{}", &key[..23]), format!("spot-{HEX}-{key}0"), format!("spot-{HEX}-é"), format!("spot-{HEX}-")] {
+            assert_eq!(invite_in(&text), Some(format!("spot-{HEX}")), "{text}");
+        }
+        assert_eq!(split_key(&code), (&code[..69], key));
+        assert_eq!(split_key(&code[..69]), (&code[..69], ""));
+        for (text, want) in [(format!("http://192.168.1.5:7777/#join={key}"), key), ("http://192.168.1.5:7777/#join".into(), ""), ("192.168.1.5".into(), ""), ("http://192.168.1.5/#join='x".into(), "")] {
+            assert!(matches!(parse_addr(&text), Ok((Target::Http(h), k)) if h == "192.168.1.5:7777" && k == want), "{text}");
+        }
     }
 
     #[test]

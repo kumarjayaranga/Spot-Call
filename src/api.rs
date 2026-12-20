@@ -2,6 +2,7 @@
 //! Everything else (messages, channels, voice signalling) goes over /ws.
 
 use crate::store::{FileMeta, Role, User};
+use crate::internet::INVITE_KEY;
 use crate::{media, util, ws, App, VERSION};
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxPath, State};
@@ -57,6 +58,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/password", post(password))
         .route("/api/invite-password", post(invite_password))
+        .route("/api/invite-link", post(invite_link))
         .route("/api/upload", post(upload).layer(DefaultBodyLimit::max(upload_limit)))
         .route("/api/name", post(rename))
         .route("/api/avatar", post(set_avatar).layer(DefaultBodyLimit::max(AVATAR_MAX)))
@@ -111,6 +113,7 @@ async fn info(State(app): S) -> Response {
         "name": *app.name.read().unwrap(),
         "setup": app.users.read().unwrap().is_empty(),
         "locked": app.invite_lock.read().unwrap().is_some(),
+        "link": !app.invite_key.read().unwrap().is_empty(),
         "https_port": https,
         "max_upload_mb": app.cfg.max_upload_mb,
     }))
@@ -173,7 +176,17 @@ struct RegisterReq {
     /// The invite password, when the server has one.
     #[serde(default)]
     invite: String,
+    /// The changeable part of the invite link they came with.
+    #[serde(default)]
+    link: String,
 }
+
+/// Whether someone with this link may make an account.
+fn link_ok(app: &App, link: &str) -> bool {
+    let key = app.invite_key.read().unwrap();
+    key.is_empty() || util::ct_eq(link.as_bytes(), key.as_bytes())
+}
+const OLD_LINK: &str = "This invite link no longer works. Ask for the new invite link.";
 
 async fn register(
     State(app): S,
@@ -183,8 +196,11 @@ async fn register(
     if !app.allow_attempt(addr.ip()) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a minute and try again.");
     }
-    // Checked first, so that without it nothing can be found out about the
+    // Checked first, so that without them nothing can be found out about the
     // names here. Not for the owner, whose account is made on the host PC.
+    if !link_ok(&app, &req.link) && !app.users.read().unwrap().is_empty() {
+        return err(StatusCode::FORBIDDEN, OLD_LINK);
+    }
     let lock = app.invite_lock.read().unwrap().clone();
     if let Some((salt, expected)) = lock.clone() {
         if !app.users.read().unwrap().is_empty() {
@@ -230,6 +246,9 @@ async fn register(
             return Err((StatusCode::FORBIDDEN, "The owner account has to be created on the host PC first."));
         }
         // Set or changed during the hashing above.
+        if !first && !link_ok(&app, &req.link) {
+            return Err((StatusCode::FORBIDDEN, OLD_LINK));
+        }
         if !first && *app.invite_lock.read().unwrap() != lock {
             return Err((StatusCode::FORBIDDEN, "The invite password has just changed. Try again."));
         }
@@ -497,6 +516,30 @@ async fn invite_password(State(app): S, headers: HeaderMap, Json(req): Json<Invi
     }
     app.send_all(&app.server_json());
     Json(json!({ "ok": true })).into_response()
+}
+
+/// The owner asks for a new invite link: from now on nobody can make an
+/// account with an earlier one. Members are not affected.
+async fn invite_link(State(app): S, headers: HeaderMap) -> Response {
+    let Some(user) = auth(&app, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in again.");
+    };
+    if user.role != Role::Owner {
+        return err(StatusCode::FORBIDDEN, "Only the owner can change the invite link.");
+    }
+    let key = util::rand_hex(INVITE_KEY / 2);
+    let saved: crate::store::Res<()> = tokio::task::block_in_place(|| {
+        let _guard = app.reg_lock.lock().unwrap();
+        app.store.meta_set("invite_key", &key)?;
+        *app.invite_key.write().unwrap() = key;
+        Ok(())
+    });
+    if saved.is_err() {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the new link.");
+    }
+    let now = app.server_json();
+    app.send_all(&now);
+    Json(now).into_response()
 }
 
 async fn logout(State(app): S, headers: HeaderMap) -> Response {

@@ -29,8 +29,21 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 const ALPN: &[u8] = b"ma-servers/1";
 const PREFIX: &str = "spot-";
+/// An invite code can end in "-" and this many hex digits: the part that
+/// changes when the owner makes a new link (see `App::invite_key`). It says
+/// who may make an account, not where the host is.
+pub const INVITE_KEY: usize = 24;
 /// Codes made before the program was called Spot.
 const OLD_PREFIX: &str = "ma-";
+
+/// An invite code's two parts: the host's address, and the changeable part
+/// ("" when there is none).
+pub fn split_key(code: &str) -> (&str, &str) {
+    match code.rsplit_once('-') {
+        Some((host, key)) if key.len() == INVITE_KEY && host.contains('-') => (host, key),
+        _ => (code, ""),
+    }
+}
 
 pub fn code_of(id: EndpointId) -> String {
     format!("{PREFIX}{id}")
@@ -126,7 +139,8 @@ impl Host {
         Ok(Host { endpoint, code })
     }
 
-    /// The invite code. It stays the same for as long as the data folder is kept.
+    /// The host's address, the first part of the invite code. It stays the
+    /// same for as long as the data folder is kept.
     pub fn code(&self) -> &str {
         &self.code
     }

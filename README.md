@@ -79,7 +79,7 @@ folder once you are happy. Invite codes now start with `spot-`; old
    server before you.
 4. Click **Copy invite link** and send the link to your friends.
 
-The same link works for everyone, on any network, and never changes:
+The same link works for everyone, on any network, until the owner makes a new one:
 
 - With Spot installed, it opens Spot and joins by itself. The browser may
   ask once whether to open Spot.
@@ -90,6 +90,11 @@ The owner can set a **password for the link** in the same window (click the
 link icon at the top left). **Generate** makes
 one up. The link stays the same; send the password
 separately. People who already have an account do not need it.
+
+**New link**, in the same window, replaces the invite link. From then on
+nobody can create an account with the old one, also not with a copy of it.
+Members stay, and sign in as before. Every member can see and copy the
+current link, so ban unwanted people first.
 
 Closing the window keeps the server running in the system tray; use the
 tray icon to open it again or to quit.
@@ -110,7 +115,8 @@ A PC behind a home router cannot be reached from outside, so the host
 makes an outgoing connection instead. Spot uses the open-source
 [iroh](https://github.com/n0-computer/iroh) library for this:
 
-- The invite code is the host's public key. The matching private key is
+- The invite code starts with the host's public key. After **New link**, it
+  also ends in a part that new people need to create an account. The matching private key is
   the file `data/internet.key`. Keep it private; back it up with the rest
   of `data` to keep the same invite code on a new PC.
 - The two PCs first meet through a public relay server and then switch to
@@ -295,7 +301,7 @@ spot-server [--port 7777] [--https-port 7443 | --no-https] [--data ./data]
           [--internet [--no-browsers]]
 ```
 
-`--internet` prints the invite code. On Windows it also lets people join in
+`--internet` prints the invite link. On Windows it also lets people join in
 a web browser; elsewhere that needs `cloudflared` installed. Only tested on Windows so far.
 
 ## Roles and safety
@@ -306,11 +312,13 @@ a web browser; elsewhere that needs `cloudflared` installed. Only tested on Wind
   limited.
 - Uploaded files are served as downloads unless they are common image
   types, and never run in the page.
-- Anyone with the invite code can create an account, unless there is an
+- Anyone with the current invite link can create an account, unless there is an
   invite password. The host checks it, so it holds for every way in. It is
-  stored as an Argon2id hash, and wrong guesses are rate limited. If a code leaks,
-  ban the unwanted accounts; to change the code, stop the server, delete
-  `data/internet.key` and start again (everyone then needs the new code).
+  stored as an Argon2id hash, and wrong guesses are rate limited. If a link
+  leaks, ban the unwanted accounts first, then click **New link**: every member
+  can see the new link.
+  Someone with the old link can still open the sign-in page, but cannot
+  create an account.
 - Changing your password signs out every other device at once.
 - Each person can have at most 200 MB of uploaded files that are not yet
   in a message. Uploads that were never sent are deleted after 24 hours.
@@ -358,7 +366,7 @@ a web browser; elsewhere that needs `cloudflared` installed. Only tested on Wind
 - Removing an attachment before sending frees its space in the 200 MB
   allowance at once. An upload cancelled in its last moment ("finishing…")
   may still be stored, and then counts until the 24-hour clean-up.
-- Without an invite password, anyone with the invite code can sign up.
+- Without an invite password, anyone with the current invite link can sign up.
   Banned accounts do not count toward the 10,000-account
   limit.
 - An error while you join a voice channel (for example sending too fast)
