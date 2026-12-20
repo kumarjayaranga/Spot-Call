@@ -26,7 +26,7 @@ function worker() {
     close() { this.state = 'closed'; }
   }
   const self = { postMessage: (m) => env.posts.push(m) };
-  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
+  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, ACK, lag, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
     self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval() {}, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
     WebSocket: class { constructor() { env.socket = this; this.readyState = 1; } send(b) { env.sent.push(b); } },
@@ -251,4 +251,13 @@ test('no delay: a second stall right after the first is noticed at once', async 
     if (i === 6900) before = w.env.encoded.length;
   }
   assert.ok(w.env.encoded.length - before < 3, 'still encoded ' + (w.env.encoded.length - before));
+});
+
+test('answers with and without the time of arrival both count', () => {
+  const w = worker();
+  const ack = (total, ...at) => { const b = new ArrayBuffer(9 + at.length * 8), d = new DataView(b); d.setUint8(0, w.ACK); d.setFloat64(1, total, true); if (at.length) d.setFloat64(9, at[0], true); return b; };
+  w.onBinary(ack(0)); // from an older host
+  assert.equal(w.lag(), 0);
+  w.onBinary(ack(0, 5));
+  assert.equal(w.lag(), 0);
 });

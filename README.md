@@ -209,7 +209,7 @@ in Settings → Video, or in the **Video quality** menu in the call:
 
 | Delay | On a slow connection |
 | --- | --- |
-| No delay | The picture stays live (0.3 to 1.1 seconds behind on slow connections in our tests) and gets less sharp. When that is not enough, some pictures are left out. |
+| No delay | The picture stays live (0.3 to 1.2 seconds behind on slow connections in our tests, with a rare peak of a few seconds) and gets less sharp. When that is not enough, some pictures are left out. |
 | Up to 10 seconds (the default) | Every picture stays sharp and arrives later, at most 10 seconds. |
 | Up to 30 seconds | The same, at most 30 seconds. |
 

@@ -138,12 +138,12 @@ function flush() {
     ws.send(i.buf);
   }
 }
-// at: when it arrived there, by the host's clock.
+// at: when it arrived there, by the host's clock (null from an older host).
 function onAck(total, at) {
   acked = Math.max(acked, Math.min(total, sent));
   let last = null;
   while (flying.length && flying[0][1] <= acked) last = flying.shift();
-  if (last) { way = onWay(at - last[0]); heard = now(); trip = Math.max(0, heard - last[0] - way); }
+  if (last) { way = at == null ? 0 : onWay(at - last[0]); heard = now(); trip = Math.max(0, heard - last[0] - way); }
   const t = now();
   marks.push([t, acked]);
   while (marks.length > 2 && t - marks[0][0] > 1000) marks.shift();
@@ -402,7 +402,7 @@ const shows = new Map(); // "uid|cam" or "uid|screen" -> Show
 let got = 0;
 function onBinary(buf) {
   const d = new DataView(buf);
-  if (d.getUint8(0) === ACK) return onAck(d.getFloat64(1, true), d.getFloat64(9, true));
+  if (d.getUint8(0) === ACK) return onAck(d.getFloat64(1, true), d.byteLength >= 17 ? d.getFloat64(9, true) : null);
   if (d.getUint8(0) !== FRAME || buf.byteLength < HEAD) return;
   got += buf.byteLength;
   const a = new ArrayBuffer(9), ad = new DataView(a);
