@@ -55,6 +55,14 @@ const LIVE_WAIT: Duration = Duration::from_millis(600);
 const LIVE_SLOW: Duration = Duration::from_millis(150);
 /// Live: how long one full picture may be on its way.
 const LIVE_FULL: Duration = Duration::from_secs(3);
+
+/// The time all stamps here use. It starts from the system's clock but never
+/// steps when that one is corrected: a step would look like a slow upload.
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<(Instant, u64)> = std::sync::OnceLock::new();
+    let (at, ms) = START.get_or_init(|| (Instant::now(), util::now_ms()));
+    ms + at.elapsed().as_millis() as u64
+}
 /// Live: how much longer than the way there and back a picture may be
 /// under way before the next one has to wait here, where it can be skipped.
 const LIVE_FLIGHT: Duration = Duration::from_millis(200);
@@ -291,7 +299,7 @@ impl Peer {
         if kind == VOICE {
             let mut o = self.out.lock().unwrap();
             let q = o.queues.entry((from, false)).or_default();
-            let old = util::now_ms() as f64 - VOICE_OLD_MS;
+            let old = clock_ms() as f64 - VOICE_OLD_MS;
             q.items.retain(|i| i.at > old);
             q.items.push_back(Item { data: data.clone(), at, came: Instant::now(), key: false, video: false });
             q.bytes = q.items.iter().map(|i| i.data.len()).sum();
@@ -327,6 +335,8 @@ impl Peer {
             let age = q.items[0].came.elapsed();
             let mut to = if age > LIVE_SLOW { Push::Slow } else { Push::Ok };
             let waited = match o.full {
+                // Full pictures of others must not put this off for ever.
+                _ if age > LIVE_FULL + LIVE_WAIT => age,
                 Some((_, t)) if t.elapsed() < LIVE_FULL => Duration::ZERO,
                 _ => o.full_done.map_or(age, |t| age.min(t.elapsed())),
             };
@@ -355,7 +365,7 @@ impl Peer {
             return to;
         }
 
-        let behind = util::now_ms() as f64 - q.items[0].at;
+        let behind = clock_ms() as f64 - q.items[0].at;
         let max_queue = if max > 10_000.0 { MAX_LONG_QUEUE } else { MAX_QUEUE };
         if behind > max || q.bytes > max_queue {
             if let Some(i) = q.items.iter().rposition(|i| i.key && i.video) {
@@ -438,7 +448,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
                     if !app.conns.lock().unwrap().contains_key(&conn) {
                         break;
                     }
-                    me.tell(json!({ "t": "clock", "c": c, "s": util::now_ms() }));
+                    me.tell(json!({ "t": "clock", "c": c, "s": clock_ms() }));
                 }
                 Ok(In::To { users }) => me.out.lock().unwrap().to = users,
                 Ok(In::View { on }) => {
@@ -465,7 +475,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
                 let mut a = vec![ACK];
                 a.extend_from_slice(&(got as f64).to_le_bytes());
                 // When, so that the sender can tell a slow upload from a slow answer.
-                a.extend_from_slice(&(util::now_ms() as f64).to_le_bytes());
+                a.extend_from_slice(&(clock_ms() as f64).to_le_bytes());
                 me.control(Message::Binary(a));
                 frame(&app, &me, conn, b, &mut asked);
             }
@@ -489,7 +499,7 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
     let (kind, key, lane) = (b[1], b[2] & KEY != 0, b[3]);
     let at = f64::from_le_bytes(b[12..20].try_into().unwrap());
     // A wrong time would make every viewer jump, or wait for ever.
-    let now = util::now_ms() as f64;
+    let now = clock_ms() as f64;
     if !(CAMERA..=VOICE).contains(&kind) || (kind == VOICE) != me.voice || !at.is_finite() || at > now + 5_000.0 || at < now - 120_000.0 {
         return;
     }

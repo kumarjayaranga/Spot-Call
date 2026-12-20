@@ -256,7 +256,7 @@ full screen, and volume. They go away again after a moment.
 - On the large picture, pinch with two fingers, or use the mouse wheel, to
   zoom in and out. Drag to move around. On a phone, double-tap zooms too.
 - Zoom and turning are only for you; the others see no change.
-- On a phone, the round arrow in the camera button flips between the front
+- On a phone, the button with the round arrow, beside the camera button, flips between the front
   and back camera. The picture follows when you turn the phone, for you and
   for the others.
 

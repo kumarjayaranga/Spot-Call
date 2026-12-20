@@ -54,8 +54,9 @@ function onWay(w) {
 const serverNow = () => now() + offset;
 function onClock(m) {
   const t = now(), rtt = t - m.c;
-  onWay(m.s - m.c);
-  clocks.push({ rtt, off: m.s + rtt / 2 - t });
+  // Without what it waited on the way there: how long answers take.
+  const back = Math.max(0, rtt - onWay(m.s - m.c));
+  clocks.push({ rtt, back, off: m.s + rtt / 2 - t });
   if (clocks.length > 15) clocks.shift();
   const best = clocks.reduce((a, b) => (b.rtt < a.rtt ? b : a));
   // Moved gently: a jump would show as a hiccup in what is playing.
@@ -106,7 +107,7 @@ const flying = []; // [when it was made, `sent` after it]: on its way to the hos
 // arrived, or the oldest still under way once its answer is overdue.
 function lag() {
   const t = now(), old = flying.length ? flying[0][0] : out.length ? out[0].t : t;
-  const rtt = Math.max(trip, clocks.length ? clocks[clocks.length - 1].rtt : 0);
+  const rtt = Math.max(trip, clocks.length ? clocks[clocks.length - 1].back : 0);
   return Math.max(t - heard < 400 ? way : 0, t - old - rtt);
 }
 let outBytes = 0, sent = 0, acked = 0, marks = [], flight = MIN_FLIGHT;
@@ -142,7 +143,7 @@ function onAck(total, at) {
   acked = Math.max(acked, Math.min(total, sent));
   let last = null;
   while (flying.length && flying[0][1] <= acked) last = flying.shift();
-  if (last) { way = onWay(at - last[0]); heard = now(); trip = heard - last[0]; }
+  if (last) { way = onWay(at - last[0]); heard = now(); trip = Math.max(0, heard - last[0] - way); }
   const t = now();
   marks.push([t, acked]);
   while (marks.length > 2 && t - marks[0][0] > 1000) marks.shift();

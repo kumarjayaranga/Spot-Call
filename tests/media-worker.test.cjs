@@ -231,3 +231,24 @@ test('switching to no delay leaves the old backlog behind', async () => {
   w.message({ t: 'late', ms: 0 });
   assert.equal(w.out.length, 0);
 });
+
+test('no delay: a second stall right after the first is noticed at once', async () => {
+  const w = worker();
+  w.setLate(0);
+  const cast = new w.Cast(1, 30), way = [];
+  let sent = 0, total = 0;
+  // Nothing arrives from 3 to 6 s, nor from 6.5 s on.
+  const stuck = (i) => (i >= 3000 && i < 6000) || i >= 6500;
+  let before = 0;
+  for (let i = 0; i < 8000; i++) {
+    w.env.t++;
+    if (i % 33 === 0) cast.feed(pic());
+    if (i % 4 === 0) cast.tick(w.env.t);
+    if (i < 60) await settle();
+    for (; sent < w.env.sent.length; sent++) { total += w.env.sent[sent].byteLength; way.push(total); }
+    if (i === 6000) w.onClock({ c: w.env.t - 3000, s: w.env.t - 10 });
+    if (!stuck(i)) while (way.length) w.onAck(way.shift(), w.env.t);
+    if (i === 6900) before = w.env.encoded.length;
+  }
+  assert.ok(w.env.encoded.length - before < 3, 'still encoded ' + (w.env.encoded.length - before));
+});

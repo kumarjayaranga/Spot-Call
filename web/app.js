@@ -3302,7 +3302,7 @@ function zoomAt(t, s, cx, cy, dx = 0, dy = 0) {
 }
 function tileTouch(t) {
   const { el } = t, pts = new Map(); // fingers on the picture
-  let dragged = false, start = null, touch = false, tapped = -1e9;
+  let dragged = false, start = null, touch = false, shown = false, tapped = -1e9;
   // (Not "contains": a button that changes its icon has let go of the one that was clicked.)
   const own = (e) => e.composedPath().includes(t.tools);
   const middle = () => {
@@ -3311,6 +3311,7 @@ function tileTouch(t) {
   };
   el.addEventListener('pointerdown', (e) => {
     touch = e.pointerType !== 'mouse';
+    shown = el.classList.contains('show'); // before the tap moves the focus here, which shows them
     clearTimeout(t.single); // the tile must not move away under a finger
     if (e.isPrimary) pts.clear(); // one whose end was missed
     if (!pts.size) { dragged = false; start = { x: e.clientX, y: e.clientY }; }
@@ -3352,7 +3353,7 @@ function tileTouch(t) {
   el.addEventListener('click', (e) => {
     if (own(e)) return showTools(t);
     if (dragged) { dragged = false; return; }
-    const quick = performance.now() - tapped < 320, shown = el.classList.contains('show');
+    const quick = performance.now() - tapped < 320;
     tapped = quick ? -1e9 : performance.now();
     clearTimeout(t.single);
     if (touch) showTools(t);
