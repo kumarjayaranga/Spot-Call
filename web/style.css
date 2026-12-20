@@ -354,6 +354,7 @@ body.has-full .call { position: fixed; inset: var(--titlebar) 0 0 0; z-index: 16
 .tile.standby .tile-watch { top: calc(50% + 28px); }
 .tile.standby .tile-watch .ic { fill: currentColor; }
 .tile-waiting { font-size: 13px; color: var(--muted); }
+.tile:not(.empty) .tile-waiting { position: absolute; padding: 6px 10px; background: rgb(0 0 0 / .75); color: white; border-radius: 8px; pointer-events: none; }
 .tile:not(.standby) .tile-watch {
   right: 8px; bottom: 8px; background: rgb(0 0 0 / .72); color: white;
   opacity: 0; pointer-events: none; transition: opacity .15s, background .12s;
@@ -434,6 +435,19 @@ body.has-full .call { position: fixed; inset: var(--titlebar) 0 0 0; z-index: 16
 .dialog h4 { margin: 8px 0 0; font-size: 13px; font-weight: 600; color: var(--text); }
 .dialog p { color: var(--muted); font-size: 13.5px; }
 .dialog p.error { color: var(--danger); }
+.diag-list { display: grid; gap: 10px; min-width: 0; }
+.diag-list section { padding: 12px 14px; border-radius: var(--r-lg); background: rgb(255 255 255 / .045); }
+.diag-list h4 { margin: 0; overflow-wrap: anywhere; }
+.diag-list dl { margin: 8px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.diag-list dt { font-size: 12px; color: var(--muted); }
+.diag-list dd { margin: 1px 0 0; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#diagnostics.retry { color: var(--warn); }
+#callName { overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 500px) {
+  .diag-list dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .call .chat-head { gap: 5px; padding-inline: 8px; }
+  .call .chat-head #callMark, .call .chat-head #callCount { display: none; }
+}
 .dialog .row > .btn { flex: none; white-space: nowrap; }
 .lock-box { display: grid; gap: 8px; }
 .dialog .copy { font-family: "Cascadia Code", Consolas, monospace; font-size: 13px; }
@@ -467,6 +481,7 @@ input.switch:disabled { opacity: .45; cursor: default; }
 .vid-play svg { fill: currentColor; stroke: none; margin-left: 3px; }
 
 .banner { position: fixed; top: calc(var(--titlebar) + 10px); left: 50%; transform: translateX(-50%); z-index: 30; padding: 6px 14px; border-radius: 8px; font-size: 13px; font-weight: 500; }
+.banner:has(button) { width: max-content; max-width: 95%; overflow-wrap: anywhere; }
 .toasts { position: fixed; right: 18px; bottom: 18px; z-index: 40; display: grid; gap: 8px; justify-items: end; pointer-events: none; }
 .toast { max-width: 340px; padding: 9px 14px; border-radius: var(--r-lg); font-size: 13.5px; background: rgb(var(--tint) / .86); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .1), 0 14px 30px -12px rgb(0 0 0 / .7); animation: pop .2s; }
 .toast.act { display: flex; align-items: center; gap: 12px; pointer-events: auto; }

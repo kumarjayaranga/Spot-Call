@@ -75,16 +75,28 @@ const PENDING_FILES: usize = 500;
 /// Unsent uploads are deleted after a day.
 const PENDING_KEEP: Duration = Duration::from_secs(24 * 3600);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Voice {
     pub channel: u64,
     pub conn: u64,
+    /// Stable for a short reconnect, different in a second window.
+    pub call_id: String,
     pub muted: bool,
     pub deaf: bool,
-    /// Camera on.
-    pub video: bool,
-    /// Sharing the screen.
-    pub screen: bool,
+    /// Only resume watching the same uninterrupted share after a disconnect.
+    pub cam_id: Option<String>,
+    pub screen_id: Option<String>,
+}
+
+impl Voice {
+    fn set_video(&mut self, video: bool, screen: bool) {
+        if self.cam_id.is_some() != video {
+            self.cam_id = video.then(|| util::rand_hex(8));
+        }
+        if self.screen_id.is_some() != screen {
+            self.screen_id = screen.then(|| util::rand_hex(8));
+        }
+    }
 }
 
 pub struct App {
@@ -249,7 +261,9 @@ impl App {
         let smuted = self.smuted.lock().unwrap();
         v.iter()
             .map(|(u, s)| {
-                (s.channel, json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf, "video": s.video, "screen": s.screen, "smuted": smuted.contains(u) }))
+                (s.channel, json!({ "user": u, "channel": s.channel, "muted": s.muted, "deaf": s.deaf,
+                    "video": s.cam_id.is_some(), "screen": s.screen_id.is_some(), "cam_id": s.cam_id, "screen_id": s.screen_id,
+                    "smuted": smuted.contains(u) }))
             })
             .collect()
     }

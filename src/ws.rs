@@ -88,7 +88,14 @@ enum In {
     SetRole { user: u64, role: String },
     SetBanned { user: u64, banned: bool },
     ServerUpdate { name: String },
-    VoiceJoin { channel: u64 },
+    VoiceJoin {
+        channel: u64,
+        resume: Option<String>,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default)]
+        deaf: bool,
+    },
     VoiceLeave,
     VoiceState {
         muted: bool,
@@ -210,7 +217,7 @@ async fn run(socket: WebSocket, app: Arc<App>, addr: SocketAddr) {
         // peer at once: 400 at most, refilling 40 per second.
         signal: Bucket::new(400.0, 10.0),
     };
-    // Clients ping every 25 s; a silent socket is considered gone.
+    // Clients ping regularly. Allow for background timer throttling.
     while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(75), stream.next()).await {
         match msg {
             Message::Text(t) => {
@@ -461,6 +468,19 @@ fn remove_uploads(app: &App, ids: &[String]) {
     for id in ids {
         let _ = std::fs::remove_file(app.cfg.data_dir.join("uploads").join(id));
     }
+}
+
+// A manual join can move a call to another device. An automatic retry
+// must not displace someone who has since joined in a different window.
+fn call_for_join(active: Option<&Voice>, channel: u64, resume: Option<String>) -> Result<String, String> {
+    let Some(id) = resume else { return Ok(util::rand_hex(8)) };
+    if active.is_some_and(|s| s.channel != channel || s.call_id != id) {
+        return Err("Voice is active in another window.".into());
+    }
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Please join the channel again.".into());
+    }
+    Ok(id)
 }
 
 fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Result<(), String> {
@@ -735,12 +755,13 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
         // ---- voice ----------------------------------------------------------
         // Audio travels directly between the people in a voice channel
         // (WebRTC). The server only introduces them to each other.
-        In::VoiceJoin { channel } => {
+        In::VoiceJoin { channel, resume, muted, deaf } => {
             if channel_kind(app, me, channel).as_deref() != Some("voice") {
                 return Err("That voice channel no longer exists.".into());
             }
-            let (peers, replaced) = {
+            let (peers, replaced, call_id) = {
                 let mut v = app.voice.lock().unwrap();
+                let call_id = call_for_join(v.get(&me.id), channel, resume)?;
                 let peers: Vec<u64> = v
                     .iter()
                     .filter(|(u, s)| s.channel == channel && **u != me.id)
@@ -749,8 +770,11 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                 if peers.len() >= MAX_VOICE_PEERS {
                     return Err("That voice channel is full.".into());
                 }
-                let old = v.insert(me.id, Voice { channel, conn, muted: false, deaf: false, video: false, screen: false });
-                (peers, old.filter(|o| o.conn != conn).map(|o| o.conn))
+                let old = v.insert(me.id, Voice {
+                    channel, conn, call_id: call_id.clone(), muted: muted || deaf, deaf,
+                    cam_id: None, screen_id: None,
+                });
+                (peers, old.filter(|o| o.conn != conn).map(|o| o.conn), call_id)
             };
             // Access may have been taken away while joining (removed from
             // the channel, demoted): check again now that the entry is in, so
@@ -767,7 +791,9 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
             if let Some(old_conn) = replaced {
                 app.send_conn(old_conn, &json!({ "t": "voice_moved" }));
             }
-            app.send_conn(conn, &json!({ "t": "voice_joined", "channel": channel, "peers": peers }));
+            let smuted = app.smuted.lock().unwrap().contains(&me.id);
+            app.send_conn(conn, &json!({ "t": "voice_joined", "channel": channel, "peers": peers,
+                "call_id": call_id, "smuted": smuted }));
             app.broadcast_voice();
         }
         In::VoiceLeave => {
@@ -791,8 +817,7 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
                     Some(s) if s.conn == conn => {
                         s.muted = muted;
                         s.deaf = deaf;
-                        s.video = video;
-                        s.screen = screen;
+                        s.set_video(video, screen);
                         true
                     }
                     _ => false,
@@ -857,4 +882,33 @@ fn act(app: &Arc<App>, me: &User, conn: u64, msg: In, limits: &mut Limits) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_preserves_only_the_original_call_and_share() {
+        let In::VoiceJoin { channel, resume, muted, deaf } =
+            serde_json::from_str(r#"{"t":"voice_join","channel":7}"#).unwrap()
+        else { panic!() };
+        assert!(!muted && !deaf && resume.is_none());
+        let id = call_for_join(None, channel, resume).unwrap();
+        let mut v = Voice {
+            channel, conn: 42, call_id: id.clone(), muted, deaf, cam_id: None, screen_id: None,
+        };
+        assert_eq!(call_for_join(Some(&v), channel, Some(id.clone())).unwrap(), id);
+        assert_eq!(call_for_join(None, channel, Some(id.clone())).unwrap(), id);
+        assert!(call_for_join(Some(&v), 8, Some(id.clone())).is_err());
+        let other = call_for_join(Some(&v), channel, None).unwrap();
+        assert!(call_for_join(Some(&v), channel, Some(other)).is_err());
+        v.set_video(true, true);
+        let (cam, screen) = (v.cam_id.clone(), v.screen_id.clone());
+        v.set_video(false, true);
+        assert!(v.cam_id.is_none());
+        v.set_video(true, true);
+        assert_ne!(cam, v.cam_id);
+        assert_eq!(screen, v.screen_id);
+    }
 }

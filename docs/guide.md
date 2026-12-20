@@ -207,6 +207,17 @@ sound. You stay in voice and can keep watching other tiles. Opening chat
 pauses the picture but keeps the sound of the shares you chose. When a
 person ends a share, their next share waits for you to start watching again.
 
+If the connection to the room drops, Spot tries to rejoin voice for up to
+45 seconds. **Cancel** stops this attempt. Your mute and deafen settings
+stay in effect. Spot resumes watching only the same uninterrupted shares.
+You choose when to turn your own camera or screen sharing back on. If your
+browser pauses audio, select **Resume audio**.
+
+If a picture stops arriving for about five seconds while you're watching,
+Spot requests a fresh frame for that stream. **Recovering video…** means
+it is waiting for playback to restart. You can still stop watching. A
+screen with no movement can still be sending frames and needs no recovery.
+
 The sender chooses the resolution, frame rate and how to handle a slow
 connection under **Delay** in Settings → Video or in the **Video quality**
 menu in the call.
@@ -246,10 +257,29 @@ When two PCs cannot connect directly and everything takes a public relay
 
 Spot never enlarges a picture: a 1080p screen is sent as 1080p with 4K
 chosen, and a camera that cannot reach the chosen setting sends its best.
-**Source quality** sends the full screen or window at its own frame rate.
+**Source quality** requests the full screen or window at its own frame rate.
+Capture, encoding, the network and playback can each limit the result.
 Turn on **Settings → Video → Show call stats** to see the size, frames per
 second, bandwidth and delay at the top of a picture. With stats off, the
 screen share keeps a short quality summary next to the person's name.
+
+Choose the signal bars in the call header or **Video quality → Connection
+diagnostics** for live readings. **Copy without names** copies a snapshot
+with numbered participants. A dash means the measurement is unavailable.
+
+| Reading | What it measures |
+| --- | --- |
+| Captured | Frames the sender gets from the screen or camera. A still screen can supply very few. |
+| Encoded | Frames the encoder produces, including repeats. The viewer gets the sender's recent sample with each full frame. |
+| Delivered | Video frames handed to the player's output. This is the fallback label on browsers without playback counters. |
+| Displayed | Frames the browser reports presenting. This can be lower than the delivered rate. |
+| Host RTT and upload backlog | The round trip to the video host and the estimated delay while sending to it. |
+| Playback delay | Estimated time from the sender's frame timestamp to video output on the viewer. |
+
+For example, 60 encoded FPS and 10 captured FPS can mean that the sender
+is repeating frames. If 60 frames arrive each second and the browser
+displays 30, check the viewing device. If upload backlog grows during
+motion, check the sender's connection and compare the host readings.
 
 Voice over WebRTC shows packet loss, jitter and round-trip time when
 available. If voice switches to the host, **voice relay** shows the

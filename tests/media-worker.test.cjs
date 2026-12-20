@@ -28,9 +28,10 @@ function worker() {
   }
   const self = { postMessage: (m) => env.posts.push(m) };
   const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, ACK, lag, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, setSmall() { small = true; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
-    self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval(fn, ms) { if (ms === 1000) env.stats = fn; }, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
+    self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval(fn, ms) { if (ms === 1000) env.stats = fn; if (ms === 2000) env.clock = fn; },
+    setTimeout(fn, ms) { env.retry = { fn, ms }; }, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
-    WebSocket: class { constructor() { env.socket = this; this.readyState = 1; this.bufferedAmount = 0; } send(b) { env.sent.push(b); } },
+    WebSocket: class { constructor() { env.socket = this; this.readyState = 1; this.bufferedAmount = 0; } send(b) { env.sent.push(b); } close() { this.readyState = 3; this.onclose(); } },
     AudioEncoder: class { constructor({ output }) { env.audio = output; } },
     // Like the real one: counts on from the first piece's time.
     AudioDecoder: class { constructor(cb) { this.cb = cb; this.n = 0; } configure() {} close() {}
@@ -240,6 +241,111 @@ test('frames that come before the first clock answer are counted', () => {
   s.onmessage({ data: '{"t":"clock","c":0,"s":0}' });
   s.onmessage({ data: b.slice(0) });
   assert.deepEqual(acks(), [1000, 2000]);
+});
+
+function viewer(direct = false) {
+  const w = worker(), e = w.env;
+  w.message({ t: 'open', direct });
+  const view = (screen, on = true, visible = true, cam = []) => w.message({ t: 'view', on, visible, watch: { cam, screen } });
+  view([9]); e.socket.onopen();
+  e.socket.onmessage({ data: '{"t":"opened"}' });
+  e.socket.onmessage({ data: '{"t":"clock","c":0,"s":0}' });
+  const sample = (time) => { e.t = time; e.stats(); return e.posts.at(-1); };
+  const requests = () => e.sent.filter((m) => typeof m === 'string').map(JSON.parse).filter((m) => m.t === 'refresh');
+  return { w, e, view, sample, requests };
+}
+
+test('no first frame triggers a targeted refresh with backoff, canceled on stop or hide', () => {
+  const { w, e, sample, view, requests } = viewer();
+  sample(4999); assert.equal(requests().length, 0);
+  sample(5000); sample(10000);
+  assert.deepEqual(requests(), [{ t: 'refresh', user: 9, kind: 2 }]);
+  sample(15000); assert.equal(requests().length, 2);
+  view([9], false); sample(50000);
+  view([9], true, false); sample(100000);
+  view([9]); sample(101000);
+  assert.equal(requests().length, 2);
+  view([]); sample(160000); w.message({ t: 'refresh', k: '9|screen' });
+  assert.equal(requests().length, 2);
+  assert.equal(e.posts.filter((m) => m.t === 'recovering').length, 2);
+});
+
+test('a frozen screen discards stale video, keeps audio and resumes at the next key frame', () => {
+  const { w, e, sample, view, requests } = viewer();
+  view([9], true, true, [9]);
+  const s = new w.Show(9, 2), cam = new w.Show(9, 1);
+  w.shows.set('9|screen', s); w.shows.set('9|cam', cam);
+  const frame = (num, at, key) => ({ num, size: 22, at, flags: key ? 3 : 0, share: 8, lane: 0, data: new Uint8Array(4),
+    info: key ? { codec: 'avc1.640034', w: 1280, h: 720, fps: 30, captured: 29.8, encoded: 30 } : null });
+  e.t = 10; s.take(frame(0, 1, true));
+  e.t = 200; s.tick(200);
+  assert.equal(sample(1000).showing['9|screen'].captured, 29.8);
+  e.t = 5000;
+  cam.show({ ...pic(), timestamp: 5000000 });
+  s.hearFrame({ info: { rate: 48000, ch: 1 }, at: 4990, share: 7, size: 400 });
+  const stalled = sample(5300);
+  assert.equal(stalled.showing['9|screen'].bps, 0, 'shared audio is separate from video bitrate');
+  assert.equal(s.ears.length, 1);
+  assert.ok(s.wait && s.decs.length === 0);
+  assert.deepEqual(requests(), [{ t: 'refresh', user: 9, kind: 2 }]);
+  s.take(frame(1, 5290, false)); assert.equal(s.store.length, 0);
+  s.take(frame(2, 5290, true));
+  e.t = 5600; s.tick(e.t);
+  assert.ok(e.posts.some((m) => m.t === 'resumed' && m.kind === 2));
+  assert.equal(sample(6000).refreshes['9|screen'], 1);
+});
+
+test('a blocked track writer cannot accumulate frames or count failed writes as delivery', async () => {
+  const { w, sample, requests } = viewer(true);
+  const s = new w.Show(9, 2);
+  w.shows.set('9|screen', s);
+  let writes = 0, aborted = 0;
+  s.writer = { write() { writes++; return new Promise(() => {}); }, async abort() { aborted++; } };
+  for (let i = 0; i < 50; i++) s.show({ ...pic(), timestamp: 0 });
+  assert.equal(sample(1000).showing['9|screen'].fps, 0);
+  assert.equal(writes, 4);
+  sample(5000); assert.equal(aborted, 1); assert.equal(requests().length, 1);
+  w.message({ t: 'out', k: '9|screen', writable: { getWriter: () => ({ async write() {} }) } });
+  s.show({ ...pic(), timestamp: 5100000 }); await settle();
+  assert.equal(sample(6000).showing['9|screen'].fps, 1);
+});
+
+test('silent media socket retries once and ignores late replies from the superseded socket', () => {
+  const { e, sample } = viewer();
+  const first = e.socket;
+  for (let i = 0; i < 7; i++) e.clock();
+  assert.equal(first.readyState, 3);
+  assert.equal(e.retry.ms, 300);
+  assert.equal(sample(15000).rtt, null);
+  e.retry.fn(); e.socket.onopen();
+  assert.deepEqual(JSON.parse(e.sent.at(-1)).watch.screen, [9]);
+  first.onmessage({ data: '{"t":"clock","c":0,"s":0}' });
+  assert.equal(sample(16000).rtt, null);
+  e.socket.onmessage({ data: '{"t":"clock","c":15968,"s":15984}' });
+  assert.equal(sample(17000).rtt, 32);
+});
+
+test('full frames report recent captured and encoded rates separately on a still screen', async () => {
+  const w = worker(), e = w.env, c = new w.Cast(2, 30);
+  w.casts.set(2, c);
+  await share(w, c, 1000, (t) => t < 250 && t % 33 === 0); e.stats();
+  await share(w, c, 1000, () => false); e.stats();
+  const sent = e.posts.at(-1).sending[2];
+  assert.equal(sent.fresh, 0); assert.ok(sent.fps >= 29);
+  c.wantKey = true;
+  await share(w, c, 250, () => false);
+  const lastKey = e.sent.filter((b) => new DataView(b).getUint8(2) & 1).at(-1);
+  const info = JSON.parse(new TextDecoder().decode(new Uint8Array(lastKey, 24, new DataView(lastKey).getUint16(20, true))));
+  assert.equal(info.captured, 0); assert.equal(info.encoded, sent.fps);
+});
+
+test('desktop encoder that stops producing output is restarted without recapturing', async () => {
+  const w = worker(), c = new w.Cast(2, 30);
+  w.env.hold = true;
+  await share(w, c, 2450, (t) => t % 33 === 0);
+  w.env.hold = false; await settle();
+  await share(w, c, 500, (t) => t % 33 === 0);
+  assert.ok(w.env.encoders >= 2 && w.env.sent.length > 0);
 });
 
 test('a phone\'s picture is sent as it lies, with how to turn it, and shown upright', async () => {

@@ -99,6 +99,7 @@
       <h2 id="callName"></h2>
       <p id="callCount"></p>
       <span class="grow"></span>
+      <button type="button" class="ibtn" id="diagnostics" title="Connection diagnostics" aria-label="Connection diagnostics" aria-haspopup="dialog"></button>
       <button type="button" class="btn small" id="onlyVideo" aria-pressed="false">Hide no-video</button>
       <button type="button" class="btn small" id="showChat">Show chat</button>
     </header>
@@ -116,7 +117,7 @@
   </aside>
 </div>
 
-<div id="banner" class="banner glass" hidden></div>
+<div id="banner" class="banner glass" role="status" hidden></div>
 <div id="layer"></div>
 <div id="toasts" class="toasts" aria-live="assertive"></div>
 <div id="audio" hidden></div>

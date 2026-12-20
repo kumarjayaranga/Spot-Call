@@ -115,6 +115,8 @@ enum In {
     Clock { c: f64 },
     /// Whether the call view is open. Closed, only sound is sent.
     View { on: bool, watch: Option<Watch> },
+    /// A stalled decoder needs a new full picture on just this stream.
+    Refresh { user: u64, kind: u8 },
     /// Who needs this person's voice through the host.
     To { users: HashSet<u64> },
 }
@@ -139,6 +141,14 @@ struct Queue {
     live: Option<Instant>,
     /// Bytes sent so far, to share the connection evenly between queues.
     used: u64,
+}
+
+impl Queue {
+    fn reset_picture(&mut self) {
+        self.items.retain(|i| !i.video);
+        self.bytes = self.items.iter().map(|i| i.data.len()).sum();
+        self.need_key = true;
+    }
 }
 
 struct Out {
@@ -229,10 +239,23 @@ impl Peer {
         }
         if !on {
             for q in o.queues.values_mut() {
-                q.items.retain(|i| !i.video);
-                q.bytes = q.items.iter().map(|i| i.data.len()).sum();
-                q.need_key = true;
+                q.reset_picture();
             }
+        }
+    }
+
+    fn refresh(&self, user: u64, kind: u8) {
+        if self.voice || !matches!(kind, CAMERA | SCREEN) {
+            return;
+        }
+        let mut o = self.out.lock().unwrap();
+        if !o.view {
+            return;
+        }
+        // No new subscription. push() asks the sender for a rate-limited
+        // key frame on the next delta. Leave shared sound and voice alone.
+        if let Some(q) = o.queues.get_mut(&(user, kind == CAMERA)) {
+            q.reset_picture();
         }
     }
 
@@ -494,6 +517,7 @@ async fn run(socket: WebSocket, app: Arc<App>) {
                 }
                 Ok(In::To { users }) => me.out.lock().unwrap().to = users,
                 Ok(In::View { on, watch }) => me.view(on, watch),
+                Ok(In::Refresh { user, kind }) => me.refresh(user, kind),
                 _ => {}
             },
             Message::Binary(b) if b.first() == Some(&ACK) && b.len() == 9 => {
@@ -604,6 +628,29 @@ mod tests {
 
     fn send(p: &Peer, from: u64, kind: u8, key: bool) -> Push {
         p.push(from, kind, key, clock_ms() as f64, &Arc::new(vec![0; HEAD + 1]))
+    }
+
+    #[test]
+    fn refresh_only_resets_a_watched_picture_and_keeps_sound() {
+        let p = open(r#"{"t":"open","key":"test","watch":{"cam":[2],"screen":[2]}}"#);
+        for kind in [CAMERA, SCREEN, SOUND] {
+            send(&p, 2, kind, true);
+        }
+        p.refresh(3, SCREEN);
+        p.refresh(2, SCREEN);
+        assert!(matches!(send(&p, 2, SCREEN, false), Push::NeedKey));
+        assert!(matches!(send(&p, 2, CAMERA, false), Push::Ok));
+        assert!(matches!(send(&p, 3, SCREEN, true), Push::Ok));
+        {
+            let o = p.out.lock().unwrap();
+            assert_eq!(o.queues.len(), 2);
+            assert_eq!(o.queues[&(2, true)].items.len(), 2);
+            let q = &o.queues[&(2, false)];
+            assert_eq!(q.bytes, HEAD + 1);
+            assert!(!q.items[0].video);
+        }
+        assert!(matches!(send(&p, 2, SCREEN, true), Push::Ok));
+        assert!(matches!(send(&p, 2, SCREEN, false), Push::Ok));
     }
 
     #[test]

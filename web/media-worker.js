@@ -32,7 +32,7 @@ let ws = null, url = '', key = '', open = false, stopped = false, retry = 0;
 let small = false;
 const HELD = 3; // pictures given to the encoder that have not come out yet
 const STUCK = 2000; // ms without one coming out, before it is set up again
-let view = true, direct = false;
+let view = true, visible = true, direct = false;
 // Listen to the call independently of the pictures the viewer chooses.
 let watch = { cam: [], screen: [] };
 // A second copy of this worker, with its own connection, carries voice for
@@ -78,9 +78,11 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   got = 0; // frames can arrive before the first clock answer
   const me = ws;
-  me.onopen = () => me.send(JSON.stringify({ t: 'open', key, voice, watch: voice ? undefined : watch }));
+  me.silent = 0;
+  me.onopen = () => { if (me === ws) me.send(JSON.stringify({ t: 'open', key, voice, watch: voice ? undefined : watch })); };
   me.onmessage = (e) => {
     if (me !== ws) return;
+    me.silent = 0;
     if (typeof e.data !== 'string') return onBinary(e.data);
     const m = JSON.parse(e.data);
     if (m.t === 'clock') { onClock(m); if (!open) ready(); }
@@ -97,6 +99,8 @@ function connect() {
   me.onclose = () => {
     if (me !== ws) return;
     open = false; ws = null;
+    clocks = [];
+    if (!stopped) post({ t: 'link', state: 'reconnecting' });
     if (voice) { voiceIn.clear(); voiceBytes = 0; }
     out.length = 0; outBytes = 0; flying.length = 0;
     if (!stopped) setTimeout(connect, Math.min(5000, 300 * 2 ** retry++));
@@ -104,12 +108,20 @@ function connect() {
 }
 function ready() {
   open = true; retry = 0;
+  post({ t: 'link', state: 'connected' });
+  for (const p of progress.values()) p.since = now();
   sent = acked = 0; marks = []; flight = MIN_FLIGHT; flying.length = 0;
   for (const c of casts.values()) c.wantKey = true;
 }
 const tell = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
 const askClock = () => tell({ t: 'clock', c: now() });
-setInterval(() => { if (ws) askClock(); }, 2000);
+setInterval(() => {
+  if (!ws || stopped) return;
+  if (++ws.silent <= 6) return askClock();
+  const dead = ws;
+  dead.onclose();
+  dead.close();
+}, 2000);
 
 // ---- sending queue ----
 // About one second of what the connection carries is handed over at a
@@ -259,16 +271,19 @@ class Cast {
     // several take turns, each with its own every second, third… picture.
     if (this.area !== w * h) { this.area = w * h; this.lanes = 0; }
     this.lanes = small ? 1 : this.lanes || clamp(Math.ceil(w * h * fps / 130e6), 1, 4);
-    for (let i = 0; i < this.lanes; i++) this.encs.push(this.encoder(i));
+    try { for (let i = 0; i < this.lanes; i++) this.encs.push(this.encoder(i)); }
+    catch { this.busy = false; return this.failed(); }
     this.wantKey = true; this.busy = false;
   }
   encoder(lane) {
     const { cfg } = this.pick, share = this.share;
-    const info = new TextEncoder().encode(JSON.stringify({ codec: cfg.codec, w: this.w, h: this.h, rot: this.rot || undefined, fps: this.fps, lanes: this.lanes }));
+    const info = { codec: cfg.codec, w: this.w, h: this.h, rot: this.rot || undefined, fps: this.fps, lanes: this.lanes };
     const enc = new VideoEncoder({
       output: (c) => {
         if (share !== this.share || this.dead) return;
-        const first = c.type === 'key', inf = first ? info : new Uint8Array(0);
+        // Optional recent measurements on full pictures. Older viewers
+        // ignore these fields and the configured rate stays independent.
+        const first = c.type === 'key', inf = first ? new TextEncoder().encode(JSON.stringify({ ...info, ...this.rates })) : new Uint8Array(0);
         const buf = new ArrayBuffer(HEAD + inf.length + c.byteLength), d = new DataView(buf);
         enc.outAt = now();
         // An encoder may leave a picture out without a word. With only a few
@@ -329,7 +344,7 @@ class Cast {
     const enc = this.encs[this.turn];
     // An encoder takes a moment to start. Pictures waiting for it would make
     // the whole share late, so the first ones are left out.
-    if (small && enc.nums.length) {
+    if (enc.nums.length) {
       // If nothing comes out any more, the encoder is started again. (Time
       // without pictures, as on a locked phone, does not count.)
       if (t - enc.tried > 500) enc.outAt = now();
@@ -359,7 +374,7 @@ class Cast {
     const f = new VideoFrame(src, { timestamp: Math.round((t + offset) * 1000), ...(rot ? { rotation: 360 - rot } : null) });
     if (!enc.nums.length) enc.outAt = now();
     enc.nums.push(small ? f.timestamp : this.n++);
-    try { enc.encode(f, { keyFrame, ...this.options() }); } finally { f.close(); }
+    try { enc.encode(f, { keyFrame, ...this.options() }); } catch { return this.failed(); } finally { f.close(); }
     this.turn = (this.turn + 1) % this.lanes;
   }
   // Encoders that only take a bit rate are told a lower one instead.
@@ -512,15 +527,54 @@ function onVoice(d, buf) {
   dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: d.getFloat64(12, true) * 1000, data }));
 }
 
+// Start the clock at subscription, including when the first video packet
+// never arrives. Audio on the same share must not conceal a frozen picture.
+const progress = new Map();
+function trackViews() {
+  const wanted = new Set();
+  for (const what of ['cam', 'screen']) for (const uid of watch[what]) {
+    const k = uid + '|' + what;
+    wanted.add(k);
+    if (!progress.has(k)) progress.set(k, { uid, kind: what === 'cam' ? CAMERA : SCREEN,
+      since: now(), attempts: 0, refreshes: 0 });
+  }
+  for (const k of progress.keys()) if (!wanted.has(k)) progress.delete(k);
+}
+function refreshPicture(k, t) {
+  const p = progress.get(k);
+  if (!p || !view || !visible || !open || stopped || t - (p.lastTry ?? -Infinity) < 5000) return;
+  p.since = p.lastTry = t;
+  p.attempts++; p.refreshes++;
+  post({ t: 'recovering', uid: p.uid, kind: p.kind });
+  const s = shows.get(k);
+  if (s) {
+    s.dropDecoders();
+    s.store = []; s.wait = true; s.next = -1; s.info = s.size = null;
+    s.st.shown = 0; s.st.delay = undefined;
+    s.drawing = 0;
+    if (s.writer) { s.writer.abort().catch(() => {}); s.writer = null; }
+    // Rebind the output as well, in case the player stopped accepting frames.
+    post({ t: 'show', uid: p.uid, kind: p.kind });
+  }
+  tell({ t: 'refresh', user: p.uid, kind: p.kind });
+}
+function checkPictures(t) {
+  if (!open || !view || !visible || stopped) return;
+  for (const [k, p] of progress) {
+    if (t - p.since >= Math.min(30000, 5000 * 2 ** p.attempts)) refreshPicture(k, t);
+  }
+}
+
 class Show {
   constructor(uid, kind) {
     this.uid = uid; this.kind = kind;
+    this.k = uid + '|' + (kind === CAMERA ? 'cam' : 'screen');
     this.store = []; this.pics = []; this.decs = []; this.share = -1; this.next = -1; this.wait = true;
     this.delay = 0; this.late = []; this.cushion = 150; this.stall = -1e9; this.lastTick = now();
     this.writer = null; this.writing = 0; this.info = null; this.max = 10000;
     this.drawing = 0; // pictures the page has not drawn yet
     this.ears = []; this.adec = null; this.ashare = -1;
-    this.st = { shown: 0, bytes: 0, stalls: 0 }; this.shownAt = 0;
+    this.st = { shown: 0, bytes: 0, stalls: 0 };
     post({ t: 'show', uid, kind });
   }
   // How late frames arrive, over the last 8 seconds, decides how far
@@ -567,7 +621,7 @@ class Show {
     if (this.wait) return;
     this.next = i.num + 1; this.max = limitOf(i.flags);
     this.arrived(i.at);
-    if (i.info) this.info = i.info;
+    if (i.info) { this.info = i.info; this.infoAt = now(); }
     this.store.push(i);
   }
   dropDecoders() {
@@ -604,7 +658,6 @@ class Show {
   }
   hearFrame(i) {
     if (!i.info) return;
-    this.st.bytes += i.size;
     if (i.share !== this.ashare) {
       this.ashare = i.share; this.ears = [];
       if (this.adec) { try { this.adec.close(); } catch { /* already closed */ } }
@@ -652,16 +705,35 @@ class Show {
   }
   show(f) {
     if (small && !direct && this.drawing > 1) return f.close(); // the page is behind: this one is left out
-    this.st.shown++; this.shownAt = now();
+    if (direct && (!this.writer || this.writing >= 4)) return f.close();
     const rot = (this.info && this.info.rot) || 0;
     if (rot && CAN_TURN && !f.rotation) { const g = new VideoFrame(f, { rotation: rot }); f.close(); f = g; }
     const turn = CAN_TURN ? 0 : rot; // left for the page to do
     this.size = turn % 180 ? [f.displayHeight, f.displayWidth] : [f.displayWidth, f.displayHeight];
     this.st.delay = serverNow() - f.timestamp / 1000;
-    if (!direct) this.drawing++;
-    if (!direct) return post({ t: 'pic', uid: this.uid, kind: this.kind, turn, frame: f }, [f]);
-    if (!this.writer) return f.close();
-    this.writer.write(f).catch(() => { try { f.close(); } catch { /* taken over */ } });
+    if (!direct) {
+      this.drawing++;
+      post({ t: 'pic', uid: this.uid, kind: this.kind, turn, frame: f }, [f]);
+      this.delivered();
+      return;
+    }
+    const writer = this.writer;
+    this.writing++;
+    writer.write(f).then(() => {
+      if (this.writer === writer) this.delivered();
+    }, () => { try { f.close(); } catch { /* taken over */ } }).finally(() => {
+      if (this.writer === writer) this.writing--;
+    });
+  }
+  delivered() {
+    this.st.shown++;
+    const p = progress.get(this.k);
+    if (!p) return;
+    p.since = now();
+    if (p.attempts) {
+      p.attempts = 0;
+      post({ t: 'resumed', uid: this.uid, kind: this.kind });
+    }
   }
   play(i) {
     if (!this.adec) {
@@ -692,7 +764,7 @@ class Show {
     this.gen = (this.gen || 0) + 1; this.ashare = -2;
     for (const d of [...this.decs, this.adec]) if (d) { try { d.close(); } catch { /* already closed */ } }
     for (const p of this.pics) p.close();
-    if (this.writer) this.writer.close().catch(() => {});
+    if (this.writer) { this.writer.close().catch(() => {}); this.writer = null; }
     this.decs = []; this.pics = []; this.store = []; this.ears = [];
   }
 }
@@ -720,18 +792,27 @@ setInterval(() => {
     voiceBytes = 0;
     return;
   }
+  checkPictures(t);
   const sending = {}, showing = {};
   for (const c of casts.values()) {
     const side = c.rot % 180 !== 0;
     sending[c.kind] = { w: side ? c.h : c.w, h: side ? c.w : c.h, worse: c.worse, fps: c.st.frames / secs, fresh: c.st.fresh / secs, bps: c.st.bytes * 8 / secs, want: c.fps, lanes: c.lanes, codec: c.pick && c.pick.cfg.codec, hw: c.pick && c.pick.cfg.hardwareAcceleration, lag: c.st.lag };
+    c.rates = { captured: Math.round(c.st.fresh / secs * 10) / 10, encoded: Math.round(c.st.frames / secs * 10) / 10 };
     c.st = { frames: 0, bytes: 0, fresh: 0 };
   }
   for (const [k, s] of shows) {
-    showing[k] = { w: s.size && s.size[0], h: s.size && s.size[1], fps: s.st.shown / secs, bps: s.st.bytes * 8 / secs, want: s.info && s.info.fps, delay: s.st.delay, stalls: s.st.stalls };
+    const info = s.info || {};
+    const recent = (v) => t - s.infoAt < 8000 && Number.isFinite(v) && v >= 0 ? v : null;
+    showing[k] = { w: s.size && s.size[0], h: s.size && s.size[1], fps: s.st.shown / secs, bps: s.st.bytes * 8 / secs,
+      want: info.fps, captured: recent(info.captured), encoded: recent(info.encoded), codec: info.codec,
+      delay: s.st.shown ? s.st.delay : null, stalls: s.st.stalls };
     s.st = { shown: 0, bytes: 0, stalls: s.st.stalls, delay: s.st.delay };
   }
-  post({ t: 'stats', sending, showing, behind: out.length && offset != null ? serverNow() - out[0].at : 0,
-    rtt: clocks.length ? clocks[clocks.length - 1].rtt : null });
+  const refreshes = {};
+  for (const [k, p] of progress) refreshes[k] = p.refreshes;
+  post({ t: 'stats', sending, showing, refreshes,
+    behind: open ? Math.max(0, lag(), out.length && offset != null ? serverNow() - out[0].at : 0) : null,
+    rtt: open && clocks.length ? clocks[clocks.length - 1].rtt : null });
 }, 1000);
 
 self.onmessage = (e) => {
@@ -774,11 +855,16 @@ self.onmessage = (e) => {
     pcm.n += m.x.length;
   }
   else if (m.t === 'unsendsound') stopSound();
-  else if (m.t === 'out') { const s = shows.get(m.k); if (s) s.writer = m.writable.getWriter(); }
+  else if (m.t === 'out') { const s = shows.get(m.k); if (s) { s.writing = 0; s.writer = m.writable.getWriter(); } }
+  else if (m.t === 'refresh') refreshPicture(m.k, now());
   else if (m.t === 'unshow') { const s = shows.get(m.k); if (s) { s.stop(); shows.delete(m.k); } }
   else if (m.t === 'view') {
+    const paused = !view || !visible;
     view = m.on;
+    visible = m.visible !== false;
     if (m.watch) watch = m.watch;
+    trackViews();
+    if (paused) for (const p of progress.values()) p.since = now();
     for (const [k, s] of shows) {
       if (!watch[s.kind === CAMERA ? 'cam' : 'screen'].includes(s.uid)) { s.stop(); shows.delete(k); }
     }

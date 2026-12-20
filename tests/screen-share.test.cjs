@@ -11,7 +11,8 @@ function client(extra = {}) {
   const boot = app.lastIndexOf('\nwire();');
   assert.ok(boot > 0);
   const api = 'S, V, prefs, screenConstraints, screenNeedsRestart, screenQ, camQ, statsTick, statsLoop, rtcConfig, hub, relayVoice, hubClose, ' +
-    'setWatching, isWatching, hubTidy, hubMessage, hubView, callVolume, setCallVolume, audioCtx, setHeard';
+    'setWatching, isWatching, hubTidy, hubMessage, hubView, callVolume, setCallVolume, audioCtx, setHeard, ' +
+    'ST, diagnosticSections, diagnosticReport, resetPlayback, samplePlayback';
   const document = {
     createElement: () => ({ nodeType: 1, textContent: '', append(el) { this.textContent += el.textContent; } }),
     createTextNode: (textContent) => ({ nodeType: 3, textContent }),
@@ -174,10 +175,10 @@ test('screen labels show what is really sent and shown, with the delay once it i
   for (const key of ['s1', 's2']) V.tiles.set(key, { video: { hidden: false }, quality: {} });
   await statsTick();
   assert.equal(V.tiles.get('s1').quality.textContent, 'Sending 2560×1440 · 60 fps');
-  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 30 fps');
+  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 30 fps delivered');
   hub.stats.showing['2|screen'].delay = 3210;
   await statsTick();
-  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 30 fps · 3.2 s behind');
+  assert.equal(V.tiles.get('s2').quality.textContent, '1280×720 · 30 fps delivered · 3.2 s behind');
 });
 
 function tile(screen = false) {
@@ -201,12 +202,12 @@ test('only one screen quality readout is visible when toggling detailed stats', 
   await statsTick();
   assert.equal(t.quality.hidden, true);
   assert.equal(t.stats.hidden, false);
-  assert.deepEqual(t.stats.lines, ['1728×1080 · 60 fps', '66 kbps · 351 ms delay']);
+  assert.deepEqual(t.stats.lines, ['1728×1080 · 60 fps delivered', '66 kbps · 351 ms delay']);
   prefs.stats = false;
   statsLoop();
   assert.equal(t.stats.hidden, true);
   assert.equal(t.quality.hidden, false);
-  assert.equal(t.quality.textContent, '1728×1080 · 60 fps');
+  assert.equal(t.quality.textContent, '1728×1080 · 60 fps delivered');
 });
 
 test('an unwatched screen needs no stats loop and video updates do not resample WebRTC', async () => {
@@ -246,7 +247,8 @@ test('voice switches from WebRTC to relay measurements, including mixed calls an
     return new Map([
       ['in', { type: 'inbound-rtp', timestamp, bytesReceived: timestamp * 4, packetsReceived: timestamp / 20, packetsLost: 0, jitter: 0.005 }],
       ['out', { type: 'outbound-rtp', timestamp, bytesSent: timestamp * 3 }],
-      ['pair', { type: 'candidate-pair', nominated: true, state: 'succeeded', currentRoundTripTime: 0.064, localCandidateId: 'ice' }],
+      ['pair', { type: 'candidate-pair', nominated: true, state: 'succeeded', currentRoundTripTime: 0.064, localCandidateId: 'ice', remoteCandidateId: 'other' }],
+      ['other', { candidateType: 'host' }],
       ['ice', { candidateType: timestamp === 2000 ? 'relay' : 'host' }],
     ]);
   } } });
@@ -269,4 +271,75 @@ test('voice switches from WebRTC to relay measurements, including mixed calls an
   hubClose();
   worker.onmessage({ data });
   assert.equal(hub.voiceStats, null);
+});
+
+test('displayed FPS uses browser presentation deltas, even with skipped callbacks and repeat encodes', async () => {
+  let now = 0, next, canceled;
+  const { S, V, ST, hub, statsTick, prefs, resetPlayback } = client({ performance: { now: () => now } });
+  const t = tile(true);
+  Object.assign(t.video, { srcObject: {}, clientWidth: 800, requestVideoFrameCallback(fn) { next = fn; return 8; },
+    cancelVideoFrameCallback(id) { canceled = id; } });
+  S.me = 1; V.stage = true; V.channel = 7; V.watching.screen.add(2); V.tiles.set('s2', t);
+  hub.stats = { sending: {}, showing: { '2|screen': { w: 1280, h: 720, fps: 60, encoded: 60, captured: 8, delay: 220, bps: 32000 } } };
+  let report;
+  ST.inspect = (sections) => { report = sections; };
+  await statsTick();
+  assert.equal(t.quality.textContent, '1280×720');
+  next(0, { presentedFrames: 79 });
+  now = 1500; next(now, { presentedFrames: 115 });
+  await statsTick();
+  assert.equal(t.quality.textContent, '1280×720 · 24 fps');
+  const rows = Object.fromEntries(report[1].rows);
+  assert.deepEqual([rows.Captured, rows.Encoded, rows.Delivered, rows.Displayed], ['8.0 fps', '60.0 fps', '60.0 fps', '24.0 fps']);
+  prefs.stats = true;
+  now = 2500; await statsTick();
+  assert.match(t.stats.lines[0], /0 fps displayed/);
+  resetPlayback(t);
+  assert.equal(canceled, 8);
+  const before = next;
+  before(3100, { presentedFrames: 199 });
+  assert.equal(next, before);
+  assert.equal(t.playback, null);
+});
+
+test('playback quality fallback subtracts dropped frames, recovers only a visible frozen player', () => {
+  let now = 100, total = 8;
+  const sent = [], document = { hidden: false };
+  const { hub, samplePlayback } = client({ performance: { now: () => now }, document });
+  const t = { video: { srcObject: {}, clientWidth: 700, getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: total / 4 }) } };
+  hub.link = 'connected'; hub.w = { postMessage: (m) => sent.push(m.k) };
+  const read = () => samplePlayback(t, '8|cam', 60);
+  assert.equal(read(), null);
+  total += 60; now += 1000;
+  assert.equal(read(), 45);
+  now += 4000; assert.equal(read(), 0);
+  assert.deepEqual(sent, []);
+  now += 1000; read(); read();
+  assert.deepEqual(sent, ['8|cam']);
+  document.hidden = true; now += 9000; read();
+  assert.equal(sent.length, 1);
+});
+
+test('diagnostics work without tile stats, separate relay gaps from loss and omit identifying data', async () => {
+  const { S, V, ST, hub, statsTick, diagnosticReport } = client();
+  S.me = 100; S.token = 'PRIVATE'; S.users.set(200, { name: 'HiddenName' });
+  V.stage = true; V.channel = 3;
+  V.peers.set(200, { relay: true });
+  hub.voiceLink = 'connected';
+  hub.voiceStats = { time: Date.now(), receiving: { 200: { gaps: 2, bps: 16000 } }, rtt: 83 };
+  let full = false;
+  V.peers.set(300, { pc: { connectionState: 'connected', getStats: () => new Map([
+    ['pair', { type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l', remoteCandidateId: 'r' }],
+    ['l', { candidateType: 'host', address: '127.0.0.1' }], ['r', full ? { candidateType: 'relay' } : {}],
+  ]) } });
+  let text;
+  ST.inspect = (sections) => { text = diagnosticReport(sections); };
+  await statsTick();
+  assert.match(text, /Voice relay RTT 83 ms/);
+  assert.match(text, /Voice · host relay · Peer 1[\s\S]*Audio gaps 2/);
+  assert.match(text, /Voice · WebRTC · Peer 2/);
+  assert.doesNotMatch(text, /direct|PRIVATE|HiddenName|127\.0\.0\.1|NaN|undefined|200|300/);
+  full = true;
+  await statsTick();
+  assert.match(text, /TURN relay/);
 });

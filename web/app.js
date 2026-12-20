@@ -27,6 +27,7 @@ function h(tag, props, ...kids) {
 }
 
 const ICONS = {
+  signal: 'M4 20v-3h1v3zM9 20v-7h1v7zM14 20V9h1v11zM19 20V4h1v16z',
   hash: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
   lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4',
   clock: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM12 6v6l4 2',
@@ -227,7 +228,7 @@ function screenNeedsRestart() {
   return fps > cap.fps || bigger;
 }
 const SHARE_AGAIN = 'Stop sharing and share again to lift the original capture limits.';
-const SOURCE_NOTE = 'Everyone gets exactly this size and frame rate, as long as your device can make it.';
+const SOURCE_NOTE = 'Playback depends on capture, encoding and the viewer’s device. Check Connection diagnostics for live rates.';
 function paintScreenQuality(fpsRow, now, again) {
   const select = fpsRow.querySelector('select');
   const source = prefs.screenRes === 'source';
@@ -243,7 +244,7 @@ function paintScreenQuality(fpsRow, now, again) {
   now.hidden = !(st && st.width);
   if (!now.hidden) {
     const q = screenQ(), out = hub.stats?.sending[2];
-    now.textContent = 'Sending ' + st.width + ' × ' + st.height + (out ? ' · ' + Math.round(out.fps) + ' FPS' : '')
+    now.textContent = 'Sending ' + st.width + ' × ' + st.height + (out ? ' · ' + fpsText(out.fresh) + ' captured · ' + fpsText(out.fps) + ' encoded' : '')
       + (q.w && st.width < q.w && st.height < q.h ? '. That is the full size of what you share.' : '');
   }
   again.hidden = !screenNeedsRestart();
@@ -270,6 +271,7 @@ const S = {
   pending: [], replyTo: null, draft: null, typing: new Map(), rid: 1, waiting: new Map(), ready: false,
 };
 const V = {
+  resume: null, callId: null, reconnects: 0,
   channel: null, stream: null, peers: new Map(), muted: false, deaf: false, joining: false, ctx: null, meters: new Map(), timer: 0, speaking: new Set(),
   // Microphone: `stream` is the microphone as opened, `chain` Spot's own
   // processing (see buildMic) and `sent` the track the others receive.
@@ -593,8 +595,11 @@ function connect() {
   clearTimeout(S.retryTimer);
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   S.ws = ws;
-  ws.onopen = () => ws.send(JSON.stringify({ t: 'auth', token: S.token }));
+  ws.onopen = () => { if (S.ws === ws) ws.send(JSON.stringify({ t: 'auth', token: S.token })); };
+  let missed = 0;
   ws.onmessage = (e) => {
+    if (S.ws !== ws) return;
+    missed = 0;
     let m;
     try { m = JSON.parse(e.data); } catch { return; }
     const fn = ON[m.t];
@@ -604,12 +609,21 @@ function connect() {
     if (S.ws !== ws) return;
     S.ws = null;
     clearInterval(S.pingTimer);
-    if (V.channel || V.joining) { voiceTeardown(); toast('Voice disconnected.', true); }
+    if (V.channel && S.token) rememberCall();
+    if (V.channel || V.joining) voiceTeardown(!!V.resume);
     if (!S.token) return;
-    banner('Connection lost. Reconnecting…');
+    reconnectBanner();
     S.retry = Math.min(S.retry * 2, 15000);
     S.retryTimer = setTimeout(connect, S.retry);
   };
+  // Count unanswered checks, not elapsed time in a suspended browser tab.
+  // close() itself can wait indefinitely for a dead network.
+  clearInterval(S.pingTimer);
+  S.pingTimer = setInterval(() => {
+    if (S.ws !== ws) return;
+    if (++missed > 3) { ws.onclose(); ws.close(); return; }
+    send({ t: 'ping' });
+  }, 5000);
 }
 
 const ON = {
@@ -634,14 +648,13 @@ const ON = {
     if (location.hash.startsWith('#join')) history.replaceState(null, '', location.pathname);
     S.read = LS.get('read.' + S.me, {});
     S.msgs.clear(); S.mentionRe = null;
-    clearInterval(S.pingTimer);
-    S.pingTimer = setInterval(() => send({ t: 'ping' }), 25000);
     banner('');
     $('#auth').hidden = true; $('#app').hidden = false;
     renderServer(); renderMe(); renderMembers(); renderVoiceDock();
     const saved = LS.get('chan', 0);
     const start = S.channels.find((c) => c.id === saved && c.kind === 'text') || S.channels.find((c) => c.kind === 'text');
     openChannel(start ? start.id : null);
+    if (V.resume) resumeCall();
   },
 
   msg({ m, nonce }) {
@@ -709,6 +722,7 @@ const ON = {
     if (c.id === V.channel) { renderVoiceDock(); renderStage(); } // renamed call
   },
   channel_delete(m) {
+    if (V.resume?.channel === m.id) cancelResume();
     S.channels = S.channels.filter((c) => c.id !== m.id);
     S.msgs.delete(m.id);
     if (S.cur !== m.id) return renderChannels();
@@ -749,9 +763,24 @@ const ON = {
   voice_joined(m) {
     // An unrelated error toast may have cancelled the join meanwhile; the
     // microphone is gone, so leave again instead of half joining.
-    if (!V.stream) { send({ t: 'voice_leave' }); return; }
+    if (!V.stream || V.joining !== m.channel) { send({ t: 'voice_leave' }); return; }
+    const resume = V.resume;
+    if (resume && Date.now() >= resume.until) return cancelResume();
+    forgetCall();
+    V.callId = m.call_id;
+    V.reconnects = resume ? V.reconnects + 1 : 0;
     V.joining = false; V.channel = m.channel;
+    // The authoritative mute must apply *before* the first peer gets a track.
+    if (m.smuted != null) {
+      const mine = vstate(S.me);
+      if (mine) mine.smuted = m.smuted;
+      else S.voice.push({ user: S.me, channel: m.channel, smuted: m.smuted });
+    }
     hubOpen();
+    if (resume && hub.w) for (const [uid, what, id] of resume.watch) {
+      const v = vstate(uid);
+      if (v?.channel === V.channel && id && id === v[what + '_id']) V.watching[what].add(uid);
+    }
     applyVoiceState();
     selfMeter();
     // The sound engine started only after the microphone chain was skipped
@@ -761,7 +790,14 @@ const ON = {
     for (const uid of m.peers) peer(uid, true);
     beep(true);
     renderVoiceDock(); renderMe();
-    showStage(true);
+    showStage(resume ? resume.stage : true);
+    if (resume) {
+      toast(resume.sharing ? 'Voice reconnected. Turn your camera or screen share back on when ready.' : 'Voice reconnected.');
+      const ctx = V.ctx;
+      if (ctx && !ctxLive(ctx)) toast('Your browser paused call audio.', true, {
+        ms: 20000, action: { label: 'Resume audio', run: () => { if (V.ctx === ctx) wake(ctx).then(applyHearing); } },
+      });
+    }
   },
   voice_moved() { voiceTeardown(); toast('Voice moved to your other window.'); },
   voice_kicked() { voiceTeardown(); toast('An admin disconnected you from voice.', true); },
@@ -2572,11 +2608,53 @@ function explainSecure() {
   });
 }
 
-async function voiceJoin(id) {
+// In memory only. A reload, explicit leave, rejection or account change
+// ends the intent. Always release the old capture devices on disconnect.
+const REJOIN_MS = 45000;
+function rememberCall() {
+  const watch = [];
+  for (const what of ['cam', 'screen']) for (const uid of V.watching[what]) {
+    watch.push([uid, what, vstate(uid)?.[what + '_id']]);
+  }
+  const r = V.resume = { channel: V.channel, callId: V.callId, me: S.me, token: S.token,
+    watch, stage: V.stage, sharing: !!(V.cam || V.screen), until: Date.now() + REJOIN_MS };
+  r.timer = setTimeout(() => {
+    if (V.resume === r) { cancelResume(); toast('Could not reconnect to voice. Join the channel again when ready.', true); }
+  }, REJOIN_MS);
+}
+function reconnectBanner() {
+  if (!V.resume) return banner('Connection lost. Reconnecting…');
+  banner('Reconnecting to ' + (channel(V.resume.channel)?.name || 'voice') + '… ');
+  $('#banner').append(h('button', { class: 'btn small', type: 'button', onclick: cancelResume }, 'Cancel'));
+}
+function forgetCall() {
+  if (!V.resume) return;
+  clearTimeout(V.resume.timer);
+  V.resume = null;
+  banner(S.ws ? '' : 'Connection lost. Reconnecting…');
+}
+function cancelResume() {
+  if (!V.resume) return;
+  if (V.joining) voiceLeave();
+  else forgetCall();
+}
+function resumeCall() {
+  const r = V.resume;
+  if (r.me !== S.me || r.token !== S.token || channel(r.channel)?.kind !== 'voice' ||
+      Date.now() >= r.until || (!r.callId && vstate(S.me))) {
+    cancelResume();
+    return toast('Voice disconnected. Join a channel to start a new call.', true);
+  }
+  reconnectBanner();
+  voiceJoin(r.channel, r);
+}
+async function voiceJoin(id, resume = null) {
+  if (!resume) cancelResume();
   if (V.channel === id || V.joining) return;
-  if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) return explainSecure();
+  if (S.ws?.readyState !== 1) return toast('Waiting for the server. Try again shortly.', true);
+  if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) { forgetCall(); return explainSecure(); }
   if (V.channel) voiceLeave();
-  V.joining = true;
+  V.joining = id;
   const gen = V.gen;
   // Made now, while this still counts as a click: browsers only let sound start from one.
   const ctx = audioCtx();
@@ -2585,22 +2663,26 @@ async function voiceJoin(id) {
   try {
     stream = await openMic();
   } catch {
-    if (gen === V.gen) voiceTeardown();
+    if (gen !== V.gen) return;
+    voiceTeardown();
     return toast('Microphone not available. Allow microphone access to join voice.', true);
   }
   // Cancelled while the microphone was opening (an error, or signed out).
   if (gen !== V.gen) return stopStream(stream);
   V.stream = stream;
+  if (V.muted || V.deaf || resume) stream.getAudioTracks().forEach((t) => { t.enabled = false; });
   await woke;
+  if (gen !== V.gen) return;
   const chain = await buildMic(ctx, stream);
   if (gen !== V.gen) return chain.stop();
   V.chain = chain; V.sent = chain.track;
   watchMic();
-  if (!send({ t: 'voice_join', channel: id })) voiceTeardown();
+  if (resume && Date.now() >= resume.until) return cancelResume();
+  if (!send({ t: 'voice_join', channel: id, resume: resume?.callId, muted: V.muted || V.deaf, deaf: V.deaf })) voiceTeardown(!!resume);
 }
 
 function voiceLeave() {
-  if (!V.channel && !V.joining) return;
+  if (!V.channel && !V.joining) return forgetCall();
   send({ t: 'voice_leave' });
   // Teardown first: it closes the call's sound engine, so the tone needs one of its own.
   voiceTeardown();
@@ -2667,6 +2749,7 @@ function applyHearing() {
 
 function closePeer(uid, p) {
   clearTimeout(p.timer);
+  for (const key of ST.prev.keys()) if (key.startsWith(uid + '|')) ST.prev.delete(key);
   try { p.pc.close(); } catch { /* already closed */ }
   dropEar(uid, p, 'audio');
   hubDrop(uid + '|cam'); hubDrop(uid + '|screen');
@@ -2677,7 +2760,10 @@ function closePeer(uid, p) {
   dropTile('u' + uid); dropTile('s' + uid);
 }
 
-function voiceTeardown() {
+function voiceTeardown(retrying = false) {
+  if (!retrying) forgetCall();
+  V.callId = null;
+  if (ST.close) ST.close();
   V.gen++;
   closePop(); closeQuality();
   for (const [uid, p] of [...V.peers]) closePeer(uid, p);
@@ -2770,7 +2856,8 @@ async function tuneNow(p) {
 // nothing, so that they keep their size, frame rate and sharpness on any
 // network; a slow one adds delay (see media-worker.js and src/media.rs).
 const HUB_OLD = 'This browser cannot show or send camera and screen sharing. Use the Spot program, Chrome or Edge.';
-const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, voiceStats: null, notes: new Map() };
+const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, voiceStats: null, notes: new Map(),
+  link: null, voiceLink: null, recovering: new Set() };
 const hubUrl = () => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media';
 // Whether the worker can hand finished pictures straight to the player.
 const hubDirect = () => !!window.MediaStreamTrackGenerator && 'rotation' in VideoFrame.prototype;
@@ -2778,6 +2865,7 @@ const hubWorks = () => !!(window.Worker && window.VideoEncoder && window.VideoDe
 function hubOpen() {
   hubClose();
   if (!hubWorks() || !S.media) return;
+  hub.link = 'connecting';
   const w = hub.w = new Worker('media-worker.js');
   w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); else if (e.data.frame) e.data.frame.close(); };
   w.postMessage({ t: 'open', key: S.media, direct: hubDirect(), small: SMALL, url: hubUrl() });
@@ -2791,6 +2879,8 @@ function hubClose() {
   if (hub.mic) { hub.mic(); hub.mic = null; }
   if (hub.v) hub.v.postMessage({ t: 'close' });
   hub.w = hub.v = hub.stats = hub.voiceStats = null;
+  hub.link = hub.voiceLink = null;
+  hub.recovering.clear();
   V.watching.cam.clear(); V.watching.screen.clear();
   for (const k of [...hub.shows.keys()]) hubDrop(k);
   for (const uid of hub.ears.keys()) hubDrop(uid + '|screen');
@@ -2798,7 +2888,7 @@ function hubClose() {
 }
 // Switching to chat pauses pictures but keeps the sound of chosen shares.
 function hubView() {
-  if (hub.w) hub.w.postMessage({ t: 'view', on: V.stage,
+  if (hub.w) hub.w.postMessage({ t: 'view', on: V.stage, visible: !document.hidden,
     watch: { cam: [...V.watching.cam], screen: [...V.watching.screen] } });
 }
 function isWatching(uid, what) { return V.watching[what].has(uid); }
@@ -2814,6 +2904,7 @@ function setWatching(uid, what, on) {
 }
 function stopWatching(uid, what) {
   V.watching[what].delete(uid);
+  hub.recovering.delete(uid + '|' + what);
   hubDrop(uid + '|' + what);
   const k = (what === 'cam' ? 'u' : 's') + uid, tile = V.tiles.get(k);
   if (tile) {
@@ -2904,7 +2995,15 @@ function hubSendSound(track) {
 }
 function hubMessage(m) {
   const k = m.uid + '|' + (m.kind === 1 ? 'cam' : 'screen');
-  if (m.t === 'show') {
+  if (m.t === 'link') {
+    hub.link = m.state;
+    if (hub.link !== 'connected') hub.stats = null;
+    renderStage();
+  } else if (m.t === 'recovering' || m.t === 'resumed') {
+    if (!isWatching(m.uid, m.kind === 1 ? 'cam' : 'screen')) return;
+    if (m.t === 'recovering') hub.recovering.add(k); else hub.recovering.delete(k);
+    renderStage();
+  } else if (m.t === 'show') {
     if (!isWatching(m.uid, m.kind === 1 ? 'cam' : 'screen')) return;
     hubDrop(k, true);
     if (hubDirect()) {
@@ -2936,7 +3035,7 @@ function hubMessage(m) {
   } else if (m.t === 'took') { const took = hub['took' + m.kind]; if (took) took(); } else if (m.t === 'sound') hubSound(m);
   // Only the one-second stats loop samples WebRTC. A worker update just
   // before a timer tick would otherwise leave almost no time between reads.
-  else if (m.t === 'stats') { hub.stats = m; checkTurn(m.sending[1]); hubTidy(); }
+  else if (m.t === 'stats') { hub.stats = { ...m, time: Date.now() }; checkTurn(m.sending[1]); hubTidy(); }
   else if (m.t === 'skipped') {
     hubNote('skip' + m.user, 'Your connection is too slow for ' + uname(m.user) + '’s picture. It was ' + m.max / 1000 + ' seconds behind and jumped forward to live.', true);
   } else if (m.t === 'viewerslow') {
@@ -3002,10 +3101,12 @@ function relayVoice(uid, tell) {
   try { p.pc.close(); } catch { /* already closed */ }
   if (tell) send({ t: 'signal', to: uid, data: { relay: true } });
   if (!hub.v && S.media) {
+    hub.voiceLink = 'connecting';
     const w = hub.v = new Worker('media-worker.js');
     w.onmessage = ({ data }) => {
       if (hub.v !== w) return;
       if (data.t === 'voice') hearRelayed(data);
+      else if (data.t === 'link') { hub.voiceLink = data.state; hub.voiceStats = null; renderStage(); }
       else if (data.t === 'voiceStats') hub.voiceStats = { ...data, time: Date.now() };
     };
     w.postMessage({ t: 'open', key: S.media, voice: true, url: hubUrl() });
@@ -3109,24 +3210,29 @@ function peer(uid, initiator) {
   p = { pc, audio: null, queue: [], remote: false, tuning: null, relay: false };
   V.peers.set(uid, p);
   // Hiding the address without a relay: there is no direct way to wait for.
-  p.timer = setTimeout(() => { if (V.peers.get(uid) === p && pc.connectionState !== 'connected') relayVoice(uid, true); },
-    prefs.hideIp && !S.turn ? 300 : RELAY_AFTER);
+  const waitForPeer = (ms) => {
+    clearTimeout(p.timer);
+    p.timer = setTimeout(() => { if (V.peers.get(uid) === p && pc.connectionState !== 'connected') relayVoice(uid, true); }, ms);
+  };
+  waitForPeer(prefs.hideIp && !S.turn ? 300 : RELAY_AFTER);
   if (initiator) {
     pc.addTransceiver(V.sent || 'audio', { direction: 'sendrecv', streams: V.stream ? [V.stream] : [] });
   }
-  pc.onicecandidate = (e) => { if (e.candidate) send({ t: 'signal', to: uid, data: { ice: e.candidate } }); };
+  const current = () => V.peers.get(uid) === p && !p.relay;
+  pc.onicecandidate = (e) => { if (current() && e.candidate) send({ t: 'signal', to: uid, data: { ice: e.candidate } }); };
   pc.ontrack = (e) => {
-    if (V.peers.get(uid) !== p) return;
+    if (!current()) return;
     hear(uid, p, 'audio', new MediaStream([e.track]));
   };
   pc.onconnectionstatechange = () => {
-    if (V.peers.get(uid) !== p) return;
-    if (pc.connectionState === 'connected') tunePeer(p);
+    if (!current()) return;
+    if (pc.connectionState === 'connected') { clearTimeout(p.timer); tunePeer(p); }
+    if (pc.connectionState === 'disconnected') waitForPeer(RELAY_AFTER);
     if (pc.connectionState === 'failed') relayVoice(uid, true);
   };
   if (initiator) {
     pc.createOffer().then((o) => pc.setLocalDescription(o))
-      .then(() => send({ t: 'signal', to: uid, data: { sdp: pc.localDescription } })).catch(() => {});
+      .then(() => current() && send({ t: 'signal', to: uid, data: { sdp: pc.localDescription } })).catch(() => {});
   }
   return p;
 }
@@ -3157,7 +3263,7 @@ async function onSignal(m) {
           return tr.sender.replaceTrack(i === 0 ? V.sent || null : null).catch(() => {});
         }));
         await p.pc.setLocalDescription(await p.pc.createAnswer());
-        send({ t: 'signal', to: m.from, data: { sdp: p.pc.localDescription } });
+        if (V.peers.get(m.from) === p && !p.relay) send({ t: 'signal', to: m.from, data: { sdp: p.pc.localDescription } });
       }
     } else if (d.ice) {
       if (p.remote) await p.pc.addIceCandidate(d.ice); else p.queue.push(d.ice);
@@ -3398,7 +3504,8 @@ function toggleQuality(btn) {
     now, again,
     h('h4', null, icon('refresh', 15), 'Slow connection'),
     pick('Delay', 'late', LATE, () => { applyLate(); wait.textContent = lateNote(); }, true), wait,
-    h('p', { class: 'q-note' }, SOURCE_NOTE));
+    h('p', { class: 'q-note' }, SOURCE_NOTE),
+    h('button', { type: 'button', class: 'btn wide', onclick: showDiagnostics }, icon('signal', 15), 'Connection diagnostics'));
   const layer = $('#layer');
   layer.append(el);
   // Above the button, inside the window. Held by its bottom edge, so the
@@ -3433,6 +3540,8 @@ function toggleQuality(btn) {
 function setStage(on) {
   on = !!(on && V.channel);
   if (!on) closeQuality();
+  if (!on && ST.close) ST.close();
+  if (V.stage !== on) for (const t of V.tiles.values()) resetPlayback(t);
   V.stage = on;
   hubView();
   if (!on) statsLoop();
@@ -3450,6 +3559,7 @@ function dropTile(k) {
   if (!t) return;
   if (isFull(t)) leaveFull(t);
   clearTimeout(t.idle); clearTimeout(t.single);
+  resetPlayback(t);
   t.video.srcObject = null;
   t.el.remove();
   V.tiles.delete(k);
@@ -3651,7 +3761,8 @@ function tile(k, uid, f) {
   }
   const stream = mine ? (screen ? V.screenStream : V.camStream) : watching ? hubStream(uid, what) : null;
   if (t.video.srcObject !== (stream || null)) {
-    if (t.quality) t.quality.hidden = true;
+    resetPlayback(t);
+    if (t.quality) { t.quality.hidden = true; t.quality.textContent = ''; }
     t.video.srcObject = stream || null;
     if (!stream) { if (isFull(t)) leaveFull(t); setZoom(t, 1); }
     if (stream) t.video.play().catch(() => {});
@@ -3661,7 +3772,9 @@ function tile(k, uid, f) {
   t.av.hidden = !!stream || watching;
   if (t.watch) {
     t.watch.hidden = !offered;
-    t.waiting.hidden = !watching || !!stream;
+    const retry = hub.link === 'reconnecting' || hub.recovering.has(uid + '|' + what);
+    t.waiting.hidden = !watching || (!!stream && !retry);
+    t.waiting.textContent = hub.link === 'reconnecting' ? 'Reconnecting…' : retry ? 'Recovering video…' : 'Connecting…';
   }
   const name = uname(uid);
   const u = S.users.get(uid);
@@ -3689,6 +3802,7 @@ function tile(k, uid, f) {
 
 function renderStage() {
   if (!V.stage || !V.channel) return;
+  $('#diagnostics').classList.toggle('retry', hub.link === 'reconnecting' || hub.voiceLink === 'reconnecting' || hub.recovering.size > 0);
   const c = channel(V.channel);
   const list = S.voice.filter((v) => v.channel === V.channel).sort(byUser);
   $('#callMark').replaceChildren(icon('volume', 20));
@@ -3740,9 +3854,9 @@ function renderStage() {
 // With "Show call stats" on, each tile shows what really goes over the
 // network, once a second. Camera and screen are counted where they are
 // sent and shown. Voice uses WebRTC stats or the host's voice connection.
-const ST = { timer: null, prev: new Map(), busy: false };
+const ST = { timer: null, prev: new Map(), busy: false, inspect: null, close: null };
 function needsStats() {
-  return !!V.channel && V.stage && (prefs.stats || !!V.screen || V.watching.screen.size > 0);
+  return !!V.channel && V.stage && (prefs.stats || !!ST.inspect || !!V.screen || V.watching.screen.size > 0 || V.watching.cam.size > 0);
 }
 function statsLoop() {
   const on = needsStats();
@@ -3755,6 +3869,47 @@ function statsLoop() {
     if (t.quality) t.quality.hidden = prefs.stats || !on || t.video.hidden || !t.quality.textContent;
   }
 }
+// Count presentations on this particular player. The worker can hand it
+// more frames than the browser actually presents. A callback can itself
+// miss frames, so use the counter supplied with it, not callback frequency.
+function resetPlayback(t) {
+  if (t.playback?.id != null) t.video.cancelVideoFrameCallback?.(t.playback.id);
+  t.playback = null;
+}
+function samplePlayback(t, key, delivered) {
+  const v = t.video;
+  if (!v.srcObject || document.hidden || (!v.requestVideoFrameCallback && !v.getVideoPlaybackQuality)) return null;
+  const now = performance.now();
+  let p = t.playback;
+  if (!p) {
+    p = t.playback = { time: now, last: now, count: null, prev: null, fps: null };
+    if (v.requestVideoFrameCallback) {
+      const frame = (_, info) => {
+        if (p !== t.playback) return;
+        p.count = info.presentedFrames;
+        if (p.prev == null) { p.prev = p.count; p.time = performance.now(); }
+        p.id = v.requestVideoFrameCallback(frame);
+      };
+      p.id = v.requestVideoFrameCallback(frame);
+    }
+  }
+  if (!v.requestVideoFrameCallback) {
+    const q = v.getVideoPlaybackQuality();
+    p.count = q.totalVideoFrames - q.droppedVideoFrames;
+  }
+  if (p.count != null && (p.prev == null || now - p.time >= 500)) {
+    p.fps = p.prev != null && p.count >= p.prev ? (p.count - p.prev) * 1000 / (now - p.time) : null;
+    p.prev = p.count; p.time = now;
+  }
+  // A stalled player can follow a healthy decoder. Ignore background and
+  // off-screen tiles. Decoder and network stalls are handled by the worker.
+  if (p.fps > 0 || !delivered || !v.clientWidth || hub.link !== 'connected') p.last = now;
+  else if (now - p.last >= 5000) {
+    p.last = now;
+    hub.w?.postMessage({ t: 'refresh', k: key });
+  }
+  return p.fps;
+}
 // Per second, from a counter that only grows.
 function perSec(key, value, ts) {
   if (!Number.isFinite(value) || !Number.isFinite(ts)) return null;
@@ -3766,6 +3921,7 @@ function perSec(key, value, ts) {
 // The voice connection with one person.
 async function peerStats(uid, p) {
   const r = await p.pc.getStats();
+  if (V.peers.get(uid) !== p || p.relay) return null;
   const out = { in: {}, out: {}, rtt: null, relay: null, remote: {} };
   let pairId = null;
   r.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId; });
@@ -3781,7 +3937,8 @@ async function peerStats(uid, p) {
     } else if (s.type === 'candidate-pair' && (s.id === pairId || (!pairId && s.nominated && s.state === 'succeeded'))) {
       if (s.currentRoundTripTime != null) out.rtt = s.currentRoundTripTime;
       const local = r.get(s.localCandidateId), remote = r.get(s.remoteCandidateId);
-      out.relay = !!((local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay'));
+      if (local?.candidateType === 'relay' || remote?.candidateType === 'relay') out.relay = true;
+      else if (local?.candidateType && remote?.candidateType) out.relay = false;
     }
   });
   return out;
@@ -3789,16 +3946,18 @@ async function peerStats(uid, p) {
 const grade = (v, good, okay) => (v == null ? '' : v <= good ? 'ok' : v <= okay ? 'warn' : 'bad');
 const mbps = (b) => (b == null ? '–' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' Mbps' : Math.round(b / 1e3) + ' kbps');
 const secsText = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(1) + ' s' : Math.round(ms) + ' ms');
+const fpsText = (v) => Number.isFinite(v) ? Math.round(v) + ' fps' : '–';
 function pictureText(video) {
   if (!video?.w || !video.h) return '';
-  return video.w + '×' + video.h + (video.fps == null ? '' : ' · ' + Math.round(video.fps) + ' fps')
+  return video.w + '×' + video.h + (video.fps == null ? '' : ' · ' + fpsText(video.fps) + (video.fallback ? ' delivered' : ''))
     + (video.delay > 1000 ? ' · ' + secsText(video.delay) + ' behind' : '');
 }
 function statsLines(v) {
   const span = (text, cls) => h('span', { class: cls || '' }, text);
   const lines = [], pic = v.picture;
   if (pic && pic.w) {
-    lines.push([span(pic.w + '×' + pic.h), ' · ', span(Math.round(pic.fps) + ' fps', grade(pic.want ? pic.want - pic.fps : null, 2, 8))]);
+    lines.push([span(pic.w + '×' + pic.h), ' · ', span(fpsText(pic.fps) + (pic.local ? ' encoded' : pic.fallback ? ' delivered' : ' displayed'),
+      grade(pic.want && pic.fps != null ? pic.want - pic.fps : null, 2, 8))]);
     lines.push([span(mbps(pic.bps)), ...(pic.delay == null ? [] : [' · ', span(secsText(pic.delay) + ' delay', grade(pic.delay, 600, 2500))])]);
   }
   const a = v.voice;
@@ -3827,25 +3986,33 @@ async function statsTick() {
   if (ST.busy) return;
   ST.busy = true;
   try {
-    const all = new Map(), video = hub.stats || { sending: {}, showing: {} };
-    if (prefs.stats) {
+    const all = new Map(), gen = V.gen;
+    if (prefs.stats || ST.inspect) {
       await Promise.all([...V.peers].map(async ([uid, p]) => {
         if (p.relay) return; // WebRTC was closed when voice switched to the host.
         try {
           const sample = await peerStats(uid, p);
-          if (V.peers.get(uid) === p && !p.relay) all.set(uid, sample);
+          if (sample && V.peers.get(uid) === p && !p.relay) all.set(uid, sample);
         } catch { /* closed meanwhile */ }
       }));
-      if (!needsStats()) return;
+      if (!needsStats() || V.gen !== gen) return;
     }
+    const fresh = hub.stats && (hub.stats.time == null || Date.now() - hub.stats.time < 3000);
+    const video = fresh && hub.link !== 'reconnecting' ? hub.stats : { sending: {}, showing: {} };
     const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
     const some = (xs) => xs.filter((x) => x != null);
     const relay = hub.voiceStats && Date.now() - hub.voiceStats.time < 3000 ? hub.voiceStats : null;
     const hasRelay = [...V.peers.values()].some((p) => p.relay);
     for (const [k, t] of V.tiles) {
       const uid = Number(k.slice(1)), screen = k[0] === 's', mine = uid === S.me;
-      const picture = t.video.hidden ? null
-        : mine ? video.sending[screen ? 2 : 1] : video.showing[uid + (screen ? '|screen' : '|cam')];
+      const key = uid + (screen ? '|screen' : '|cam');
+      const sample = t.video.hidden ? null : mine ? video.sending[screen ? 2 : 1] : video.showing[key];
+      let picture = null;
+      if (sample && !hub.recovering.has(key)) {
+        const fps = mine ? sample.fps : samplePlayback(t, key, sample.fps);
+        const fallback = !mine && !t.video.requestVideoFrameCallback && !t.video.getVideoPlaybackQuality;
+        picture = { ...sample, local: mine, fps: fallback ? sample.fps : fps, fallback };
+      }
       if (screen) {
         const text = pictureText(picture);
         t.quality.hidden = prefs.stats || !text;
@@ -3855,7 +4022,7 @@ async function statsTick() {
       let voice = null;
       if (!screen && !mine) {
         const s = all.get(uid);
-        if (s) voice = { bps: s.in.bps, rtt: s.rtt, loss: s.in.lost != null && s.in.got != null && s.in.lost + s.in.got > 0 ? 100 * s.in.lost / (s.in.lost + s.in.got) : null, jitter: s.in.jitter, relay: s.relay };
+        if (s) voice = { bps: s.in.bps, rtt: s.rtt, loss: packetLoss(s.in), jitter: s.in.jitter, relay: s.relay };
       } else if (!screen && all.size) {
         // WebRTC sends a separate stream to each peer, including over TURN.
         const outs = [...all.values()];
@@ -3874,7 +4041,100 @@ async function statsTick() {
       t.stats.hidden = !lines.length;
       if (lines.length) t.stats.replaceChildren(...lines);
     }
+    if (ST.inspect) ST.inspect(diagnosticSections(video, all, relay));
   } finally { ST.busy = false; }
+}
+
+function packetLoss(s) {
+  if (s.lost == null || s.got == null || s.lost + s.got <= 0) return null;
+  return 100 * s.lost / (s.lost + s.got);
+}
+
+// The panel and the tile overlays share one sample. Keep display names
+// separate so copied measurements can be shared without naming anyone.
+function diagnosticSections(video, peers, relay) {
+  const sections = [];
+  const ms = (v) => Number.isFinite(v) ? secsText(Math.max(0, v)) : '–';
+  const fps = (v) => Number.isFinite(v) ? v.toFixed(1) + ' fps' : '–';
+  const add = (title, uid, rows) => sections.push({ title, uid, rows });
+  const relayed = [...V.peers.values()].some((p) => p.relay);
+  const host = [
+    ['Video link', hub.link || 'unavailable'], ['Host RTT', ms(video.rtt)], ['Upload backlog', ms(video.behind)],
+    ['Voice rejoins', V.reconnects],
+  ];
+  if (relayed) host.push(['Voice relay RTT', ms(relay?.rtt)], ['Relay upload', mbps(relay?.sending)]);
+  add('Room host', null, host);
+  for (const what of ['screen', 'cam']) {
+    const screen = what === 'screen';
+    const users = [...V.watching[what]];
+    if (screen ? V.screen : V.cam) users.unshift(S.me);
+    for (const uid of users) {
+      const mine = uid === S.me, key = uid + '|' + what;
+      const s = (mine ? video.sending[screen ? 2 : 1] : video.showing[key]) || {};
+      const size = s.w && s.h ? s.w + '×' + s.h : 'Waiting';
+      const rows = [
+        ['Resolution', hub.recovering.has(key) ? 'Recovering' : size],
+        ['Video bitrate', mbps(s.bps)], [mine ? 'Peak encode lag' : 'Playback delay', ms(mine ? s.lag : s.delay)],
+        ['Captured', fps(mine ? s.fresh : s.captured)], ['Encoded', fps(mine ? s.fps : s.encoded)],
+      ];
+      if (mine) rows.push(['Target', s.want === 0 ? 'Source' : fps(s.want)]);
+      else {
+        const t = V.tiles.get((screen ? 's' : 'u') + uid);
+        rows.push(['Displayed', fps(s.w && !hub.recovering.has(key) ? t?.playback?.fps : null)], ['Delivered', fps(s.fps)],
+          ['Buffer stalls', s.stalls ?? '–'], ['Refresh attempts', video.refreshes?.[key] ?? '–']);
+      }
+      add(screen ? 'Screen share' : 'Camera', uid, rows);
+    }
+  }
+  for (const [uid, p] of V.peers) {
+    if (p.relay) {
+      const s = relay?.receiving[uid];
+      add('Voice · host relay', uid, [
+        ['Link', hub.voiceLink || 'connecting'], ['Incoming', mbps(s?.bps)],
+        ['Jitter', ms(s?.jitter)], ['Audio gaps', s?.gaps ?? '–'],
+      ]);
+    } else {
+      const s = peers.get(uid), loss = s && packetLoss(s.in);
+      const route = s?.relay == null ? 'WebRTC' : s.relay ? 'TURN relay' : 'direct';
+      add('Voice · ' + route, uid, [
+        ['Link', p.pc.connectionState || 'connecting'], ['Incoming', mbps(s?.in.bps)], ['Outgoing', mbps(s?.out.bps)],
+        ['Peer RTT', ms(s?.rtt * 1000)], ['Jitter', ms(s?.in.jitter * 1000)], ['Packet loss', loss == null ? '–' : loss.toFixed(1) + '%'],
+      ]);
+    }
+  }
+  return sections;
+}
+function diagnosticReport(sections) {
+  const ids = new Map();
+  return sections.map(({ title, uid, rows }) => {
+    if (uid != null && uid !== S.me && !ids.has(uid)) ids.set(uid, ids.size + 1);
+    const who = uid == null ? '' : uid === S.me ? ' · You' : ' · Peer ' + ids.get(uid);
+    return [title + who, ...rows.map(([k, v]) => k + ' ' + v)].join('\n');
+  }).join('\n\n');
+}
+function showDiagnostics() {
+  if (!V.channel || !V.stage || ST.inspect) return;
+  ST.close = dialog('Connection diagnostics', (body) => {
+    const list = h('div', { class: 'diag-list' }, 'Measuring…');
+    let latest;
+    const copy = h('button', { class: 'btn small', type: 'button', disabled: true,
+      onclick: () => copyText(diagnosticReport(latest), 'Diagnostics') }, 'Copy without names');
+    body.append(list,
+      h('p', null, 'Captured counts camera or screen frames. Encoded can include repeats. Displayed counts browser presentations. Sender rates update on full frames. A dash means no measurement.'),
+      h('div', { class: 'end' }, copy));
+    ST.inspect = (sections) => {
+      latest = sections;
+      copy.disabled = false;
+      list.replaceChildren(...sections.map(({ title, uid, rows }) => h('section', null,
+        h('h4', null, title, uid == null ? '' : ' · ' + (uid === S.me ? 'You' : uname(uid))),
+        h('dl', null, rows.map(([label, value]) => h('div', null, h('dt', null, label), h('dd', null, value)))))));
+    };
+  }, { wide: true, onClose: () => {
+    ST.close = ST.inspect = null;
+    statsLoop();
+    $('#diagnostics').focus({ preventScroll: true });
+  } });
+  statsLoop();
 }
 
 // Picks the column count that makes 16:9 tiles as large as possible.
@@ -3989,6 +4249,8 @@ function wire() {
     CTRL.dockCam, CTRL.dockScreen, dockLeave);
   renderCallControls();
   $('#showChat').onclick = () => openChannel(S.cur);
+  $('#diagnostics').append(icon('signal', 18));
+  $('#diagnostics').onclick = showDiagnostics;
   $('#onlyVideo').onclick = () => { prefs.onlyVideo = !prefs.onlyVideo; applyPrefs(); renderStage(); };
   if (window.ResizeObserver) new ResizeObserver(() => fitGrid()).observe($('#stageTiles'));
   document.addEventListener('keydown', (e) => {
@@ -4138,9 +4400,14 @@ function wire() {
   });
   window.addEventListener('focus', () => { if (S.cur && !V.stage && nearBottom()) { markRead(S.cur); renderChannels(); } });
   document.addEventListener('visibilitychange', camMark);
+  document.addEventListener('visibilitychange', () => {
+    for (const t of V.tiles.values()) resetPlayback(t);
+    hubView();
+  });
   if (SMALL) window.addEventListener('pagehide', () => { try { sessionStorage.removeItem(CAM_MARK); } catch { /* no storage here */ } });
   if (SMALL) window.addEventListener('pageshow', camMark);
-  window.addEventListener('beforeunload', () => { if (V.channel) send({ t: 'voice_leave' }); });
+  window.addEventListener('online', () => { if (S.token && !S.ws) connect(); });
+  window.addEventListener('beforeunload', () => { if (V.channel || V.joining) send({ t: 'voice_leave' }); });
 }
 
 wire();
