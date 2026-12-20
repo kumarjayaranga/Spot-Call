@@ -2309,6 +2309,11 @@ mod tests {
         for text in [format!("spot-{HEX}-{}", &key[..23]), format!("spot-{HEX}-{key}0"), format!("spot-{HEX}-é"), format!("spot-{HEX}-")] {
             assert_eq!(invite_in(&text), Some(format!("spot-{HEX}")), "{text}");
         }
+        // The way in from a link that opens Spot, and a pasted link or code.
+        let host = format!("spot-{}", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        for text in [format!("{host}-{key}"), format!("https://kumarjayaranga.github.io/Spot-Call/join/#{host}-{key}"), format!("spot://join/{host}-{key}")] {
+            assert!(matches!(parse_addr(&text), Ok((Target::Invite(id), k)) if ma_core::internet::code_of(id) == host && k == key), "{text}");
+        }
         assert_eq!(split_key(&code), (&code[..69], key));
         assert_eq!(split_key(&code[..69]), (&code[..69], ""));
         for (text, want) in [(format!("http://192.168.1.5:7777/#join={key}"), key), ("http://192.168.1.5:7777/#join".into(), ""), ("192.168.1.5".into(), ""), ("http://192.168.1.5/#join='x".into(), "")] {
