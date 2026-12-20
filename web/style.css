@@ -317,7 +317,7 @@ label { display: grid; gap: 5px; font-size: 12.5px; font-weight: 500; color: var
 
 /* Shown while the mouse moves over the tile, after a tap, or with the keyboard. */
 .tile-tools { position: absolute; z-index: 2; top: 8px; right: 8px; display: flex; gap: 4px; opacity: 0; pointer-events: none; transition: opacity .15s; }
-.tile.show .tile-tools, .tile:focus-visible .tile-tools, .tile-tools:has(:focus-visible) { opacity: 1; pointer-events: auto; }
+.tile.show .tile-tools, .tile:not(.full):focus-visible .tile-tools, .tile:not(.full) .tile-tools:has(:focus-visible) { opacity: 1; pointer-events: auto; }
 .tile-tools .ibtn { color: #fff; background: rgb(0 0 0 / .55); }
 .tile-tools .ibtn:hover { background: rgb(40 40 44 / .85); }
 .tile-tools .zoom { width: auto; padding: 0 9px; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }

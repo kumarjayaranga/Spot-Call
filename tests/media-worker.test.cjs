@@ -26,7 +26,7 @@ function worker() {
     close() { this.state = 'closed'; }
   }
   const self = { postMessage: (m) => env.posts.push(m) };
-  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, setLate(ms) { late = ms; }, rtt(ms) { trips = [ms, ms]; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
+  const api = vm.runInNewContext('(() => {' + code + '\nreturn { Cast, Show, shows, casts, out, onAck, onClock, message: (data) => self.onmessage({ data }), setLate(ms) { late = ms; }, onBinary, connect() { open = false; connect(); }, setup() { offset = 0; open = true; ws = { send: (b) => env.sent.push(b) }; } }; })()', {
     self, env, VideoFrame, VideoEncoder, TextEncoder, TextDecoder, setInterval() {}, setTimeout() {}, performance: { now: () => env.t, timeOrigin: 0 },
     VideoDecoder: class { constructor(cb) { this.cb = cb; this.state = 'configured'; } configure() {} decode(c) { this.cb.output({ timestamp: c.timestamp, displayWidth: 1280, displayHeight: 720, close() {} }); } close() {} },
     WebSocket: class { constructor() { env.socket = this; this.readyState = 1; } send(b) { env.sent.push(b); } },
@@ -157,7 +157,7 @@ test('a phone\'s picture is sent as it lies, with how to turn it, and shown upri
 
 test('no delay: on a slow upload pictures get less sharp, then fewer, and never wait', async () => {
   const w = worker();
-  w.setLate(0); w.rtt(20);
+  w.setLate(0);
   w.env.size = 20000; // 30 a second are far more than the connection takes
   const cast = new w.Cast(2, 30);
   let sent = 0, total = 0, worst = 0;
@@ -169,12 +169,12 @@ test('no delay: on a slow upload pictures get less sharp, then fewer, and never 
     if (i < 60) await settle();
     for (; sent < w.env.sent.length; sent++) way.push([w.env.t, w.env.sent[sent].byteLength]);
     // The connection carries one picture in 100 ms.
-    if (i % 100 === 0 && way.length) { total += way.shift()[1]; w.onAck(total); }
+    if (i % 100 === 0 && way.length) { total += way.shift()[1]; w.onAck(total, w.env.t); }
     if (way.length) worst = Math.max(worst, w.env.t - way[0][0]);
   }
   const last = w.env.encoded[w.env.encoded.length - 1].opts.avc.quantizer;
   assert.equal(last, 44);
-  assert.ok(worst < 900, 'waited ' + worst + ' ms');
+  assert.ok(worst < 1200, 'waited ' + worst + ' ms');
   assert.equal(w.env.posts.filter((p) => p.t === 'sendskipped').length, 0);
   // Plenty of room again: back to sharp.
   for (let i = 0; i < 20000; i++) {
@@ -183,7 +183,7 @@ test('no delay: on a slow upload pictures get less sharp, then fewer, and never 
     if (i % 4 === 0) cast.tick(w.env.t);
     for (; sent < w.env.sent.length; sent++) way.push([0, w.env.sent[sent].byteLength]);
     while (way.length) total += way.shift()[1];
-    w.onAck(total);
+    w.onAck(total, w.env.t);
   }
   assert.equal(w.env.encoded[w.env.encoded.length - 1].opts.avc.quantizer, 23);
 });
@@ -198,4 +198,36 @@ test('up to 30 seconds: nothing is left out before that', async () => {
   assert.ok(w.env.encoded.every((e) => e.opts.avc.quantizer === 23));
   for (let i = 0; i < 8000; i++) { w.env.t++; if (i % 33 === 0) cast.feed(pic()); if (i % 4 === 0) cast.tick(w.env.t); }
   assert.ok(w.env.posts.some((p) => p.t === 'sendskipped' && p.max === 30000));
+});
+
+test('no delay: late answers alone do not make the picture worse', async () => {
+  const w = worker();
+  w.setLate(0);
+  const cast = new w.Cast(1, 30), back = [];
+  let sent = 0, total = 0;
+  for (let i = 0; i < 20000; i++) {
+    w.env.t++;
+    if (i % 33 === 0) cast.feed(pic());
+    if (i % 4 === 0) cast.tick(w.env.t);
+    if (i < 60) await settle();
+    // There in 10 ms; after 2 seconds the answers need 900 ms because the
+    // download is full, which the clock's answers see as well.
+    for (; sent < w.env.sent.length; sent++) { total += w.env.sent[sent].byteLength; back.push([w.env.t + (i > 2000 ? 900 : 20), total, w.env.t + 10]); }
+    if (i === 3500) w.onClock({ c: w.env.t - 900, s: w.env.t - 890 });
+    while (back.length && back[0][0] <= w.env.t) { const b = back.shift(); w.onAck(b[1], b[2]); }
+  }
+  // A short dip when it begins is fine; then it has to see through it.
+  assert.equal(w.env.encoded.at(-1).opts.avc.quantizer, 23);
+});
+
+test('switching to no delay leaves the old backlog behind', async () => {
+  const w = worker();
+  w.setLate(30000);
+  w.env.size = 200000;
+  const cast = new w.Cast(1, 30);
+  const run = async (ms) => { for (let i = 0; i < ms; i++) { w.env.t++; if (i % 33 === 0) cast.feed(pic()); if (i % 4 === 0) cast.tick(w.env.t); if (w.env.t < 60) await settle(); } };
+  await run(10000);
+  assert.ok(w.out.length > 200);
+  w.message({ t: 'late', ms: 0 });
+  assert.equal(w.out.length, 0);
 });

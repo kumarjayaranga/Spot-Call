@@ -53,6 +53,8 @@ const MAX_LONG_QUEUE: usize = 320 * 1024 * 1024;
 /// told that it does.
 const LIVE_WAIT: Duration = Duration::from_millis(600);
 const LIVE_SLOW: Duration = Duration::from_millis(150);
+/// Live: how long one full picture may be on its way.
+const LIVE_FULL: Duration = Duration::from_secs(3);
 /// Live: how much longer than the way there and back a picture may be
 /// under way before the next one has to wait here, where it can be skipped.
 const LIVE_FLIGHT: Duration = Duration::from_millis(200);
@@ -109,7 +111,8 @@ struct Queue {
     bytes: usize,
     /// Nothing can be shown until a full picture comes.
     need_key: bool,
-    live: bool,
+    /// When the last live frame came, if the last one was live.
+    live: Option<Instant>,
     /// Bytes sent so far, to share the connection evenly between queues.
     used: u64,
 }
@@ -129,6 +132,11 @@ struct Out {
     /// `since`, and after it.
     trip: (Duration, Duration),
     since: Instant,
+    /// The last live full picture handed over (`sent` after it, when), until
+    /// it has arrived; and when that was. One takes a while on a slow
+    /// connection, and what waits behind it meanwhile is no standstill.
+    full: Option<(u64, Instant)>,
+    full_done: Option<Instant>,
     /// `used` of the queue that was last served.
     turn: u64,
     to: HashSet<u64>,
@@ -143,6 +151,8 @@ enum Push {
     Skipped,
     /// Live, and this viewer's connection does not keep up.
     Slow,
+    /// The same, and what waited was left out: goes on with a full picture.
+    Dropped,
 }
 
 /// One person's media connection.
@@ -169,6 +179,8 @@ impl Peer {
                 flying: VecDeque::new(),
                 trip: (Duration::MAX, Duration::MAX),
                 since: Instant::now(),
+                full: None,
+                full_done: None,
                 turn: 0,
                 to: HashSet::new(),
                 closed: false,
@@ -207,6 +219,10 @@ impl Peer {
         while let Some((t, _)) = o.flying.front().copied().filter(|f| f.1 <= acked) {
             o.flying.pop_front();
             o.trip.1 = o.trip.1.min(now - t);
+        }
+        if o.full.is_some_and(|f| f.0 <= acked) {
+            o.full = None;
+            o.full_done = Some(now);
         }
         if now.duration_since(o.since) > Duration::from_secs(30) {
             o.trip = (o.trip.1, Duration::MAX);
@@ -249,7 +265,8 @@ impl Peer {
         }
         // With a live picture among them nothing may pile up on the way.
         let trip = o.trip.0.min(o.trip.1).min(Duration::from_secs(2));
-        if o.queues.values().any(|q| q.live) && o.flying.front().is_some_and(|f| f.0.elapsed() > trip + LIVE_FLIGHT) {
+        let live = |q: &Queue| q.live.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        if o.queues.values().any(live) && o.flying.front().is_some_and(|f| f.0.elapsed() > trip + LIVE_FLIGHT) {
             return Ok(None);
         }
         // The queue that had the least so far goes first.
@@ -263,6 +280,9 @@ impl Peer {
         o.sent += it.data.len() as u64;
         let sent = o.sent;
         o.flying.push_back((Instant::now(), sent));
+        if it.key && it.video && it.data[2] & LIVE != 0 {
+            o.full = Some((sent, Instant::now()));
+        }
         Ok(Some(Message::Binary(it.data.to_vec())))
     }
 
@@ -300,12 +320,16 @@ impl Peer {
             }
             q.need_key = false;
         }
-        q.live = max == 0.0;
+        q.live = (max == 0.0).then(Instant::now);
         q.bytes += data.len();
         q.items.push_back(Item { data: data.clone(), at, came: Instant::now(), key, video });
-        if q.live {
-            let waited = q.items[0].came.elapsed();
-            let mut to = Push::Ok;
+        if q.live.is_some() {
+            let age = q.items[0].came.elapsed();
+            let mut to = if age > LIVE_SLOW { Push::Slow } else { Push::Ok };
+            let waited = match o.full {
+                Some((_, t)) if t.elapsed() < LIVE_FULL => Duration::ZERO,
+                _ => o.full_done.map_or(age, |t| age.min(t.elapsed())),
+            };
             if waited > LIVE_WAIT {
                 // On from the newest full picture, or from the next one.
                 let from = q.items.iter().rposition(|i| i.key && i.video);
@@ -315,18 +339,16 @@ impl Peer {
                     None => {
                         q.need_key = q.items.iter().any(|i| i.video) || q.need_key;
                         q.items.clear();
-                        to = Push::NeedKey;
+                        to = Push::Dropped;
                     }
                 }
                 // One full picture and what follows it, still not sent: start again later.
-                if q.items.front().is_some_and(|i| i.came.elapsed() > LIVE_WAIT * 3) {
+                if waited > LIVE_WAIT * 3 && q.items.front().is_some_and(|i| i.came.elapsed() > LIVE_WAIT * 3) {
                     q.items.clear();
                     q.need_key = true;
-                    to = Push::NeedKey;
+                    to = Push::Dropped;
                 }
                 q.bytes = q.items.iter().map(|i| i.data.len()).sum();
-            } else if waited > LIVE_SLOW {
-                to = Push::Slow;
             }
             drop(guard);
             self.wake.notify_one();
@@ -442,6 +464,8 @@ async fn run(socket: WebSocket, app: Arc<App>) {
                 got += b.len() as u64;
                 let mut a = vec![ACK];
                 a.extend_from_slice(&(got as f64).to_le_bytes());
+                // When, so that the sender can tell a slow upload from a slow answer.
+                a.extend_from_slice(&(util::now_ms() as f64).to_le_bytes());
                 me.control(Message::Binary(a));
                 frame(&app, &me, conn, b, &mut asked);
             }
@@ -492,10 +516,8 @@ fn frame(app: &App, me: &Peer, conn: u64, mut b: Vec<u8>, asked: &mut HashMap<(u
     for p in &peers {
         match p.push(me.uid, kind, key, at, &data) {
             Push::Ok => {}
-            Push::NeedKey => {
-                want = true;
-                slow |= limit(data[2]) == 0.0;
-            }
+            Push::NeedKey => want = true,
+            Push::Dropped => (want, slow) = (true, true),
             Push::Slow => slow = true,
             Push::Skipped => me.tell(json!({ "t": "viewerslow", "user": p.uid, "max": limit(data[2]) })),
         }

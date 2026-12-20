@@ -416,7 +416,6 @@ function setAuthMode(mode) {
   $('#tabLogin').classList.toggle('on', mode === 'login');
   $('#tabRegister').classList.toggle('on', mode === 'register');
   $('#authInviteRow').hidden = !(authLocked && mode === 'register');
-  $('#authInvite').required = authLocked && mode === 'register';
   $('#authPass').autocomplete = mode === 'register' ? 'new-password' : 'current-password';
   $('#authGo').textContent = mode === 'register' ? 'Create account' : 'Sign in';
   $('#authError').hidden = true;
@@ -453,6 +452,7 @@ async function submitAuth(e) {
       // It may have been set after this page was opened.
       authLocked = !!(await api('/api/info')).locked;
       if (authLocked && $('#authInviteRow').hidden) { setAuthMode('register'); $('#authInvite').focus(); throw new Error('This server now asks for an invite password.'); }
+      $('#authInviteRow').hidden = !authLocked;
       if (authLocked) body.invite = $('#authInvite').value;
     }
     const r = await api(authMode === 'register' ? '/api/register' : '/api/login', body);
@@ -2616,13 +2616,15 @@ async function tuneNow(p) {
 const HUB_OLD = 'This browser cannot show or send camera and screen sharing. Use the Spot program, Chrome or Edge.';
 const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, notes: new Map() };
 const hubUrl = () => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media';
+// Whether the worker can hand finished pictures straight to the player.
+const hubDirect = () => !!window.MediaStreamTrackGenerator && 'rotation' in VideoFrame.prototype;
 const hubWorks = () => !!(window.Worker && window.VideoEncoder && window.VideoDecoder);
 function hubOpen() {
   hubClose();
   if (!hubWorks() || !S.media) return;
   const w = hub.w = new Worker('media-worker.js');
   w.onmessage = (e) => { if (hub.w === w) hubMessage(e.data); };
-  w.postMessage({ t: 'open', key: S.media, direct: !!window.MediaStreamTrackGenerator, url: hubUrl() });
+  w.postMessage({ t: 'open', key: S.media, direct: hubDirect(), url: hubUrl() });
   applyLate();
   hubSend(1, V.cam); hubSend(2, V.screen); hubSendSound(V.screenAudio);
   hubView();
@@ -2651,7 +2653,9 @@ function hubSend(kind, track) {
   if (hub['stop' + kind]) { hub['stop' + kind](); hub['stop' + kind] = null; }
   if (!track) return hub.w.postMessage({ t: 'unsend', kind });
   const w = hub.w;
-  if (window.MediaStreamTrackProcessor && !(kind === 1 && hub.flat)) {
+  // A phone's browser that cannot say how its pictures lie: always copy them.
+  const copies = kind === 1 && (hub.flat || (touchy() && !('rotation' in VideoFrame.prototype)));
+  if (window.MediaStreamTrackProcessor && !copies) {
     const { readable } = new MediaStreamTrackProcessor({ track, maxBufferSize: 3 });
     return w.postMessage({ t: 'send', kind, fps: hubFps(kind), readable }, [readable]);
   }
@@ -2664,11 +2668,11 @@ function hubSend(kind, track) {
     if (!on || hub.w !== w) return;
     if (el.videoWidth) {
       const timestamp = Math.round(performance.now() * 1000);
-      let frame = new VideoFrame(el, { timestamp });
+      let frame = copies ? null : new VideoFrame(el, { timestamp });
       // A phone's picture can come as the sensor sees it, lying on its side,
       // with nothing that says so. The player shows it upright: copy that.
-      if ((frame.displayWidth > frame.displayHeight) !== (el.videoWidth > el.videoHeight)) {
-        frame.close();
+      if (!frame || (frame.displayWidth > frame.displayHeight) !== (el.videoWidth > el.videoHeight)) {
+        if (frame) frame.close();
         if (!copy) { copy = document.createElement('canvas'); pen = copy.getContext('2d', { alpha: false }); }
         if (copy.width !== el.videoWidth || copy.height !== el.videoHeight) { copy.width = el.videoWidth; copy.height = el.videoHeight; }
         pen.drawImage(el, 0, 0);
@@ -2701,7 +2705,7 @@ function hubMessage(m) {
   const k = m.uid + '|' + (m.kind === 1 ? 'cam' : 'screen');
   if (m.t === 'show') {
     hubDrop(k, true);
-    if (window.MediaStreamTrackGenerator) {
+    if (hubDirect()) {
       const gen = new MediaStreamTrackGenerator({ kind: 'video' });
       hub.shows.set(k, { stream: new MediaStream([gen]) });
       hub.w.postMessage({ t: 'out', k, writable: gen.writable }, [gen.writable]);
@@ -2757,6 +2761,11 @@ function hubTidy() {
   for (const k of [...hub.shows.keys()]) {
     const [uid, what] = k.split('|'), v = vstate(Number(uid));
     if (!v || v.channel !== V.channel || !(what === 'cam' ? v.video : v.screen)) hubDrop(k);
+  }
+  // A picture turned by hand stays turned until its camera or share ends.
+  for (const k of [...V.turns.keys()]) {
+    const v = vstate(Number(k.slice(1)));
+    if (!v || v.channel !== V.channel || !(k[0] === 's' ? v.screen : v.video)) { V.turns.delete(k); if (V.tiles.has(k)) shape(V.tiles.get(k)); }
   }
   if (V.channel && !hubWorks() && S.voice.some((v) => v.channel === V.channel && v.user !== S.me && (v.video || v.screen))) hubNote('old', HUB_OLD, true);
 }
@@ -3270,8 +3279,7 @@ function shape(t) {
 function turnTile(t) {
   V.turns.set(t.k, ((V.turns.get(t.k) || 0) + 90) % 360);
   setZoom(t, 1);
-  shape(t);
-  holdTurn(t);
+  shape(t); // the phone's own direction stays: turning that too would undo it
 }
 // Zoom: only the large or full-screen picture, and only for you.
 const canZoom = (t) => !t.video.hidden && (isFull(t) || V.focus === t.k);
@@ -3303,6 +3311,8 @@ function tileTouch(t) {
   };
   el.addEventListener('pointerdown', (e) => {
     touch = e.pointerType !== 'mouse';
+    clearTimeout(t.single); // the tile must not move away under a finger
+    if (e.isPrimary) pts.clear(); // one whose end was missed
     if (!pts.size) { dragged = false; start = { x: e.clientX, y: e.clientY }; }
     if (own(e) || !canZoom(t) || (!touch && e.button) || pts.size > 1) return;
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -3329,6 +3339,7 @@ function tileTouch(t) {
     if (!dragged) pts.delete(e.pointerId);
     clearTimeout(t.idle); el.classList.remove('show');
   });
+  for (const n of ['keydown', 'focusin']) el.addEventListener(n, () => showTools(t));
   // A touchpad pinch arrives as a wheel with Ctrl.
   el.addEventListener('wheel', (e) => {
     if (!canZoom(t)) return;
@@ -3387,7 +3398,11 @@ function tile(k, uid, f) {
     t = { k, el, video, av, label, quality, stats, tools, fs, zoomOut, key: '' };
     V.tiles.set(k, t);
     setZoom(t, 1); shape(t); tileTouch(t);
-    video.addEventListener('resize', () => { shape(t); if (isFull(t)) holdTurn(t); });
+    video.addEventListener('resize', () => {
+      const was = el.classList.contains('tall');
+      shape(t);
+      if (isFull(t) && was !== el.classList.contains('tall')) holdTurn(t);
+    });
   }
   const stream = screen ? (mine ? V.screenStream : hubStream(uid, 'screen'))
     : f.video ? (mine ? V.camStream : hubStream(uid, 'cam')) : null;
@@ -3701,6 +3716,8 @@ function wire() {
     else if (V.stage && V.focus && !document.fullscreenElement) toggleFocus(V.focus);
   });
   document.addEventListener('fullscreenchange', fullChanged);
+  // The limits of a zoomed picture follow its size.
+  window.addEventListener('resize', () => { for (const t of V.tiles.values()) if (t.z.s > 1) setZoom(t, t.z.s, t.z.x, t.z.y); });
 
   $('#tabLogin').onclick = () => setAuthMode('login');
   $('#tabRegister').onclick = () => setAuthMode('register');
@@ -3713,7 +3730,7 @@ function wire() {
   $('#deafBtn').onclick = () => { V.deaf = !V.deaf; applyVoiceState(); };
   $('#membersBtn').onclick = () => {
     // Same breakpoint as the .show-members rule in style.css.
-    if (matchMedia('(max-width: 880px)').matches) $('#app').classList.toggle('show-members');
+    if (matchMedia('(max-width: 880px), (max-height: 500px) and (pointer: coarse)').matches) $('#app').classList.toggle('show-members');
     else { prefs.members = !prefs.members; applyPrefs(); }
   };
   $('#openSide').onclick = $('#openSide2').onclick = () => $('#app').classList.toggle('show-side');

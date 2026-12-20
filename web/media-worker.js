@@ -40,14 +40,21 @@ const now = () => performance.now();
 // Both sides stamp and play frames by the server's clock. The answer that
 // came back fastest says best how far ours is off.
 let offset = null, clocks = [];
-// The shortest way there and back, in the minute before and in this one. On a
-// busy connection the answers wait too, so the latest ones say nothing.
-let trips = [Infinity, Infinity], tripAt = 0;
+// How long something takes to the host: its clock there minus ours here, so
+// only differences mean something. The smallest of the minute before and of
+// this one is the empty way. Answers are not part of it: those wait behind
+// what we watch, which says nothing about what we send.
+let ways = [Infinity, Infinity], wayAt = 0, way = 0, trip = 0, heard = -1e9;
+function onWay(w) {
+  const t = now();
+  if (t - wayAt > 60000) { ways = [ways[1], Infinity]; wayAt = t; }
+  ways[1] = Math.min(ways[1], w);
+  return w - Math.min(ways[0], ways[1]);
+}
 const serverNow = () => now() + offset;
 function onClock(m) {
   const t = now(), rtt = t - m.c;
-  if (t - tripAt > 60000) { trips = [trips[1], Infinity]; tripAt = t; }
-  trips[1] = Math.min(trips[1], rtt);
+  onWay(m.s - m.c);
   clocks.push({ rtt, off: m.s + rtt / 2 - t });
   if (clocks.length > 15) clocks.shift();
   const best = clocks.reduce((a, b) => (b.rtt < a.rtt ? b : a));
@@ -69,7 +76,7 @@ function connect() {
     if (typeof e.data !== 'string') return onBinary(e.data);
     const m = JSON.parse(e.data);
     if (m.t === 'clock') { onClock(m); if (!open) ready(); }
-    else if (m.t === 'opened') { clocks = []; trips = [Infinity, Infinity]; tripAt = now(); askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); if (voice) tell({ t: 'to', users: to }); }
+    else if (m.t === 'opened') { clocks = []; ways = [Infinity, Infinity]; wayAt = now(); way = trip = 0; askClock(); askClock(); if (!view) tell({ t: 'view', on: false }); if (voice) tell({ t: 'to', users: to }); }
     else if (m.t === 'key') { const c = casts.get(m.kind); if (c) c.wantKey = true; }
     else if (m.t === 'pressure') { const c = casts.get(m.kind); if (c) c.pressed = now(); }
     else if (m.t === 'skipped' || m.t === 'viewerslow') post(m);
@@ -95,11 +102,12 @@ setInterval(() => { if (ws) askClock(); }, 2000);
 // time. The rest waits here, where it can still be skipped.
 const out = []; // { buf, at, key, kind, t }
 const flying = []; // [when it was made, `sent` after it]: on its way to the host
-// How long the oldest picture is already under way, without the time the
-// way itself takes.
+// How much longer than usual pictures take to the host: the last one that
+// arrived, or the oldest still under way once its answer is overdue.
 function lag() {
-  const t = flying.length ? flying[0][0] : out.length ? out[0].t : null;
-  return t == null ? 0 : now() - t - Math.min(trips[0], trips[1], 1000);
+  const t = now(), old = flying.length ? flying[0][0] : out.length ? out[0].t : t;
+  const rtt = Math.max(trip, clocks.length ? clocks[clocks.length - 1].rtt : 0);
+  return Math.max(t - heard < 400 ? way : 0, t - old - rtt);
 }
 let outBytes = 0, sent = 0, acked = 0, marks = [], flight = MIN_FLIGHT;
 function push(buf, at, isKey, kind) {
@@ -129,9 +137,12 @@ function flush() {
     ws.send(i.buf);
   }
 }
-function onAck(total) {
+// at: when it arrived there, by the host's clock.
+function onAck(total, at) {
   acked = Math.max(acked, Math.min(total, sent));
-  while (flying.length && flying[0][1] <= acked) flying.shift();
+  let last = null;
+  while (flying.length && flying[0][1] <= acked) last = flying.shift();
+  if (last) { way = onWay(at - last[0]); heard = now(); trip = heard - last[0]; }
   const t = now();
   marks.push([t, acked]);
   while (marks.length > 2 && t - marks[0][0] > 1000) marks.shift();
@@ -390,7 +401,7 @@ const shows = new Map(); // "uid|cam" or "uid|screen" -> Show
 let got = 0;
 function onBinary(buf) {
   const d = new DataView(buf);
-  if (d.getUint8(0) === ACK) return onAck(d.getFloat64(1, true));
+  if (d.getUint8(0) === ACK) return onAck(d.getFloat64(1, true), d.getFloat64(9, true));
   if (d.getUint8(0) !== FRAME || buf.byteLength < HEAD) return;
   got += buf.byteLength;
   const a = new ArrayBuffer(9), ad = new DataView(a);
@@ -537,7 +548,7 @@ class Show {
     // Live: what one hiccup added must not stay.
     if (!this.max && this.delay - need > 600) this.delay = need;
     if (need > this.delay) this.delay += Math.min(need - this.delay, dt * 0.04);
-    else if (need < this.delay - (this.max ? 30 : 10)) this.delay -= Math.min(this.delay - need, dt * (!this.max ? 0.3 : this.delay - need < 1000 ? 0.02 : this.ears.length ? 0.1 : 0.25));
+    else if (need < this.delay - (this.max ? 30 : 10)) this.delay -= Math.min(this.delay - need, dt * (!this.max ? (this.adec ? 0.1 : 0.3) : this.delay - need < 1000 ? 0.02 : this.ears.length ? 0.1 : 0.25));
     const clock = serverNow() - this.delay;
     const step = 1000 / ((this.info && this.info.fps) || 60);
     // Decoded a little ahead; decoders only hold a few pictures.
@@ -635,7 +646,11 @@ setInterval(() => {
 self.onmessage = (e) => {
   const m = e.data;
   if (m.t === 'open') { url = m.url; key = m.key; direct = m.direct && CAN_TURN; voice = !!m.voice; connect(); }
-  else if (m.t === 'late') late = m.ms;
+  else if (m.t === 'late') {
+    late = m.ms;
+    // Live from now on: what still waits here is old already.
+    if (!late && out.length) { out.length = 0; outBytes = 0; for (const c of casts.values()) c.wantKey = true; }
+  }
   else if (m.t === 'to') { to = m.users; tell({ t: 'to', users: to }); }
   else if (m.t === 'send') {
     const old = casts.get(m.kind);
