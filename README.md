@@ -48,7 +48,9 @@ In a direct voice call the others can see your IP address; **Settings → Voice 
 
 ## Picture quality
 
-Everyone gets the resolution and frame rate you choose. You also choose what happens on a slow connection:
+Viewers can choose **Original**, **720p** up to 30 FPS or **360p** up to
+15 FPS independently for each camera and screen. The sender chooses the
+original resolution, frame rate and how to handle a slow connection.
 
 | Delay | The picture |
 | --- | --- |
@@ -56,7 +58,9 @@ Everyone gets the resolution and frame rate you choose. You also choose what hap
 | Up to 10 seconds (default) | stays sharp, arrives later |
 | Up to 30 seconds | the same, with more room for a bad connection |
 
-The host passes every picture on to each viewer, so the host needs the fastest upload.
+The sender uploads each requested quality once and pauses video uploads
+when no one watches. The host forwards each viewer's selected quality.
+[More about playback, picture-in-picture and viewer lists](docs/guide.md#choose-your-playback-quality)
 
 ## Good to know
 

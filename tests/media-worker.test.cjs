@@ -231,6 +231,146 @@ test('watch choices filter frames before decode, survive reconnect and stop scre
   assert.deepEqual([...w.shows.keys()], ['9|screen']);
 });
 
+function withLayers(layers = true) {
+  const w = worker(), e = w.env;
+  w.message({ t: 'open' });
+  e.socket.onopen();
+  const receive = (m) => e.socket.onmessage({ data: JSON.stringify(m) });
+  receive({ t: 'opened', layers });
+  receive({ t: 'clock', c: 0, s: 0 });
+  const audience = (...modes) => receive({ t: 'audience', cam: [],
+    screen: modes.map((quality, i) => ({ user: i + 2, quality, paused: quality === 3 })) });
+  return { w, e, receive, audience };
+}
+
+test('only watched qualities use encoders and an upload is shared by viewers on the same quality', async () => {
+  const { w, e, audience } = withLayers();
+  w.message({ t: 'send', kind: 2, fps: 60 });
+  const c = w.casts.get(2);
+  const run = (ms) => share(w, c, ms, t => t % 16 === 0);
+  await run(1000);
+  e.stats();
+  assert.equal(e.encoders, 0);
+  assert.equal(e.posts.at(-1).sending[2].idle, true);
+  audience(2, 2);
+  await settle();
+  await run(1000);
+  e.stats();
+  const low = e.posts.at(-1).sending[2];
+  assert.equal(e.encoders, 1);
+  assert.deepEqual([low.quality, low.w, low.h, low.want], [2, 640, 360, 15]);
+  assert.ok(low.fresh > 55 && low.fps >= 14 && low.fps <= 16);
+  assert.ok(e.encoded.every(f => f.w === 640 && f.h === 360));
+  audience(0, 1, 2, 1, 2);
+  await settle();
+  e.sent.length = 0;
+  await run(1000);
+  e.stats();
+  const full = e.posts.at(-1).sending[2];
+  assert.equal(e.encoders, 3);
+  assert.deepEqual([full.quality, full.w, full.h, full.want], [0, 1920, 1080, 60]);
+  const packets = e.sent.filter(x => x.byteLength);
+  assert.equal(full.bps, packets.reduce((n, b) => n + b.byteLength * 8, 0));
+  for (const [tier, fps] of [60, 30, 15].entries()) {
+    const count = packets.filter(b => new DataView(b).getUint8(2) >> 4 === tier).length;
+    assert.ok(Math.abs(count - fps) <= 2, 'tier ' + tier + ' sent ' + count);
+  }
+  e.size = 700000;
+  await run(300);
+  assert.ok(w.out.length);
+  audience(3);
+  assert.equal(w.out.length, 0);
+  assert.equal(c.variants.size, 0);
+  assert.equal(c.active, false);
+  assert.ok(c.last);
+});
+
+test('audio-only viewers keep one screen sound upload and the last viewer leaving stops it', () => {
+  const { w, e, audience } = withLayers();
+  w.message({ t: 'sendsound', readable: { getReader() { return { read: async () => ({ done: true }) }; } } });
+  const audio = () => e.audio({ timestamp: 0, byteLength: 10, copyTo() {} });
+  const count = () => e.sent.filter(x => x.byteLength && new DataView(x).getUint8(1) === 3).length;
+  audio();
+  assert.equal(count(), 0);
+  audience(1, 2, 3); audio();
+  assert.equal(count(), 1);
+  audience(3); audio();
+  assert.equal(count(), 2);
+  audience(); audio();
+  assert.equal(count(), 2);
+});
+
+test('switches reject late video, preserve shared sound and pause everything except the visible PiP', () => {
+  const { w, e } = withLayers();
+  const watch = { cam: [7], screen: [7, 8] };
+  const view = (tier, on = true, visible = true, pip = null) => {
+    w.message({ t: 'view', on, visible, watch, quality: { '7|screen': tier, '7|cam': 1 }, pip });
+    return JSON.parse(e.sent.at(-1));
+  };
+  const packet = (uid, kind, tier) => {
+    const b = new ArrayBuffer(28), d = new DataView(b);
+    d.setUint8(0, 1); d.setUint8(1, kind); d.setUint32(4, uid, true);
+    d.setUint8(2, (tier << 4) | 3);
+    w.onBinary(b);
+  };
+  assert.deepEqual(view(2).watch.modes, { 7: [1, 2] });
+  packet(7, 2, 0);
+  assert.equal(w.shows.size, 0);
+  packet(7, 2, 2);
+  const screen = w.shows.get('7|screen');
+  assert.equal(screen.store.length, 1);
+  w.message({ t: 'refresh', k: '7|screen' });
+  screen.ashare = 4;
+  screen.ears.push({ at: -100 });
+  view(1);
+  packet(7, 2, 2);
+  assert.equal(screen.store.length, 0);
+  assert.equal(screen.ashare, 4);
+  packet(7, 2, 1);
+  assert.equal(screen.store.length, 1);
+  assert.equal(screen.ears.length, 1);
+  screen.delivered();
+  assert.equal(e.posts.at(-1).t, 'resumed');
+  const pip = view(1, false, false, '7|screen');
+  assert.equal(pip.on, true);
+  assert.deepEqual(pip.watch.modes, { 7: [3, 1], 8: [0, 3] });
+  assert.equal(screen.store.length, 1);
+  packet(7, 1, 1); packet(8, 2, 0);
+  assert.equal(w.shows.size, 1);
+  packet(8, 3, 0);
+  assert.ok(w.shows.has('8|screen'));
+  w.connect(); e.socket.onopen();
+  assert.deepEqual(JSON.parse(e.sent.at(-1)).watch, pip.watch);
+  assert.equal(view(1, true, false, '99|screen').on, false);
+  assert.equal(screen.store.length, 0);
+});
+
+test('reduced layers never upscale portrait video and canceled setup cannot restart an upload', async () => {
+  const { w, e, audience } = withLayers();
+  audience(2);
+  w.message({ t: 'send', kind: 2, fps: 10 });
+  const c = w.casts.get(2);
+  c.feed(pic(320, 480));
+  audience();
+  await settle();
+  assert.equal(e.encoders, 0);
+  audience(2);
+  await settle();
+  e.t = 100; c.tick(100);
+  assert.deepEqual([e.encoded[0].w, e.encoded[0].h, c.variants.get(2).fps], [320, 480, 10]);
+  e.t = 200; c.feed(pic(1080, 1920));
+  await settle();
+  e.t = 300; c.feed(pic(1080, 1920));
+  assert.deepEqual([e.encoded.at(-1).w, e.encoded.at(-1).h], [360, 640]);
+});
+
+test('legacy hosts report an unsupported quality instead of leaving the player frozen', () => {
+  const { w, e } = withLayers(false);
+  w.message({ t: 'view', on: true, watch: { cam: [2], screen: [] }, quality: { '2|cam': 1 } });
+  assert.ok(e.posts.some(m => m.t === 'qualityerror' && m.uid === 2 && m.kind === 1 && m.quality === 1));
+  assert.equal(JSON.parse(e.sent.at(-1)).watch.modes, undefined);
+});
+
 test('frames that come before the first clock answer are counted', () => {
   const w = worker();
   w.connect();

@@ -27,6 +27,9 @@ function h(tag, props, ...kids) {
 }
 
 const ICONS = {
+  pip: 'M10 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4M13 13h9v7h-9zM6 8l4 4m-4 0h4V8',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0z',
+  keyboard: 'M2 5h20v14H2zM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8',
   signal: 'M4 20v-3h1v3zM9 20v-7h1v7zM14 20V9h1v11zM19 20V4h1v16z',
   hash: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
   lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4',
@@ -244,8 +247,10 @@ function paintScreenQuality(fpsRow, now, again) {
   now.hidden = !(st && st.width);
   if (!now.hidden) {
     const q = screenQ(), out = hub.stats?.sending[2];
-    now.textContent = 'Sending ' + st.width + ' × ' + st.height + (out ? ' · ' + fpsText(out.fresh) + ' captured · ' + fpsText(out.fps) + ' encoded' : '')
-      + (q.w && st.width < q.w && st.height < q.h ? '. That is the full size of what you share.' : '');
+    const capture = 'Capture ' + st.width + ' × ' + st.height + (out ? ' · ' + fpsText(out.fresh) : '');
+    const upload = out?.idle ? 'Waiting for viewers' : out?.w && out.h ? 'Sending ' + pictureText(out) : '';
+    now.textContent = capture + (q.w && st.width < q.w && st.height < q.h ? '. That is the full size of what you share.' : '')
+      + (upload ? ' · ' + upload : '');
   }
   again.hidden = !screenNeedsRestart();
 }
@@ -289,6 +294,7 @@ const V = {
   gen: 0,              // bumped on every teardown, so a late camera/screen answer can tell the call is gone
   stage: false,        // the call view is showing instead of the chat
   watching: { cam: new Set(), screen: new Set() }, // only for the current call and share
+  viewQuality: new Map(), pip: null, panel: null,
   focus: null,         // key of the tile shown large, or null for the grid
   tiles: new Map(),    // key ('u<id>' person, 's<id>' screen) -> { el, video, av, label, ... }
 };
@@ -740,7 +746,7 @@ const ON = {
   server(m) { S.server.name = m.name; S.server.locked = m.locked; S.invite = m.invite; S.inviteKey = m.invite_key || ''; renderServer(); },
 
   voice(m) {
-    const before = new Set(S.voice.filter((v) => v.channel === V.channel).map((v) => v.user));
+    const before = new Map(S.voice.filter((v) => v.channel === V.channel).map((v) => [v.user, v]));
     const mineWas = vstate(S.me);
     S.voice = m.list;
     // Only while you stay in the call: an entry that goes away (channel deleted) is not an unmute.
@@ -757,7 +763,7 @@ const ON = {
         for (const uid of now) if (!before.has(uid) && uid !== S.me) beep(true);
       }
     }
-    hubTidy();
+    hubTidy(before);
     renderChannels(); renderVoiceDock(); renderStage();
   },
   voice_joined(m) {
@@ -777,9 +783,12 @@ const ON = {
       else S.voice.push({ user: S.me, channel: m.channel, smuted: m.smuted });
     }
     hubOpen();
-    if (resume && hub.w) for (const [uid, what, id] of resume.watch) {
+    if (resume && hub.w) for (const [uid, what, id, quality] of resume.watch) {
       const v = vstate(uid);
-      if (v?.channel === V.channel && id && id === v[what + '_id']) V.watching[what].add(uid);
+      if (v?.channel === V.channel && id && id === v[what + '_id']) {
+        V.watching[what].add(uid);
+        if (quality) V.viewQuality.set(uid + '|' + what, quality);
+      }
     }
     applyVoiceState();
     selfMeter();
@@ -942,7 +951,9 @@ function renderVoiceDock() {
 // keyboard focus stays on it.
 function setBtn(btn, ic, label, cls) {
   if (btn.dataset.ic !== ic) { btn.dataset.ic = ic; btn.replaceChildren(icon(ic, btn.dataset.size ? Number(btn.dataset.size) : 18)); }
-  btn.title = label; btn.setAttribute('aria-label', label);
+  const shortcut = btn.getAttribute('aria-keyshortcuts');
+  btn.title = shortcut ? label + ' (' + shortcut + ')' : label;
+  btn.setAttribute('aria-label', label);
   for (const [k, on] of Object.entries(cls || {})) btn.classList.toggle(k, !!on);
 }
 
@@ -956,6 +967,8 @@ function renderCallControls() {
   const scr = V.screen ? 'Stop sharing' : 'Share screen';
   // Deafened counts as muted here; clicking then turns both off (see toggleMute).
   setBtn(CTRL.mic, muted ? 'micOff' : 'mic', micLabel(muted, gagged), { off: muted, locked: gagged });
+  const silent = V.deaf || !callVolume();
+  setBtn(CTRL.audio, silent ? 'headOff' : 'head', 'Call audio' + (V.deaf ? ' · Deafened' : ' · ' + callVolume() + '%'), { off: silent });
   setBtn(CTRL.cam, camOn ? 'camera' : 'cameraOff', cam, { active: camOn });
   setBtn(CTRL.screen, V.screen ? 'screenOff' : 'screen', scr, { active: !!V.screen });
   setBtn(CTRL.dockCam, camOn ? 'camera' : 'cameraOff', cam, { act: camOn });
@@ -2277,28 +2290,28 @@ function syncPop() {
   if (!vstate(p.uid) || !S.users.get(p.uid)) return closePop();
   if (p.all) p.all.checked = smuted(p.uid);
 }
+// Shared by the voice popover and the in-call playback sheets.
+function volumeControl(label, initial, apply, aria = label) {
+  const num = h('output', null, initial + '%');
+  const reset = h('button', { class: 'link', type: 'button', hidden: initial === 100, onclick: () => { slider.value = 100; slider.oninput(); } }, 'Reset');
+  const slider = h('input', { type: 'range', class: 'vol', min: 0, max: 300, step: 5, value: initial, 'aria-label': aria });
+  slider.oninput = () => {
+    const v = Number(slider.value);
+    num.textContent = v + '%';
+    reset.hidden = v === 100;
+    slider.style.setProperty('--p', (v / 3) + '%');
+    apply(v);
+  };
+  slider.style.setProperty('--p', (initial / 3) + '%');
+  return [h('div', { class: 'pop-vol' }, h('span', null, label), reset, num), slider];
+}
 function openPop(uid, anchor) {
   const again = V.pop && V.pop.uid === uid;
   closePop(); closeQuality();
   const u = S.users.get(uid);
   if (again || !u || uid === S.me) return;
   const mine = heardOf(uid);
-  // A volume slider (0 to 300%) with its number and Reset, for key 'vol' or 'svol'.
-  const volume = (label, key, aria) => {
-    const num = h('output', null, mine[key] + '%');
-    const reset = h('button', { class: 'link', type: 'button', hidden: mine[key] === 100, onclick: () => { slider.value = 100; slider.oninput(); } }, 'Reset');
-    const slider = h('input', { type: 'range', class: 'vol', min: 0, max: 300, step: 5, value: mine[key], 'aria-label': aria });
-    slider.oninput = () => {
-      const v = Number(slider.value);
-      setHeard(uid, { [key]: v });
-      num.textContent = v + '%';
-      reset.hidden = v === 100;
-      slider.style.setProperty('--p', (v / 3) + '%');
-      applyHearing();
-    };
-    slider.style.setProperty('--p', (mine[key] / 3) + '%');
-    return [h('div', { class: 'pop-vol' }, h('span', null, label), reset, num), slider];
-  };
+  const volume = (label, key, aria) => volumeControl(label, mine[key], (v) => { setHeard(uid, { [key]: v }); applyHearing(); }, aria);
   const forMe = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: mine.mute,
     onchange: () => { setHeard(uid, { mute: forMe.checked }); applyHearing(); renderChannels(); renderStage(); } });
   const screenMute = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked: mine.smute,
@@ -2371,6 +2384,7 @@ function setCallVolume(value) {
     else V.bus.gain.setTargetAtTime(prefs.callVolume / 100, V.ctx.currentTime, 0.01);
   }
   applyHearing(); // the plain audio element fallback uses its own volume
+  renderCallControls();
   if (V.ctx && !ctxLive(V.ctx)) wake(V.ctx).then(applyHearing);
 }
 
@@ -2614,7 +2628,7 @@ const REJOIN_MS = 45000;
 function rememberCall() {
   const watch = [];
   for (const what of ['cam', 'screen']) for (const uid of V.watching[what]) {
-    watch.push([uid, what, vstate(uid)?.[what + '_id']]);
+    watch.push([uid, what, vstate(uid)?.[what + '_id'], V.viewQuality.get(uid + '|' + what)]);
   }
   const r = V.resume = { channel: V.channel, callId: V.callId, me: S.me, token: S.token,
     watch, stage: V.stage, sharing: !!(V.cam || V.screen), until: Date.now() + REJOIN_MS };
@@ -2814,6 +2828,10 @@ function toggleMute() {
   if (V.deaf) { V.deaf = false; V.muted = false; } else V.muted = !V.muted;
   applyVoiceState();
 }
+function toggleDeaf() {
+  V.deaf = !V.deaf;
+  applyVoiceState();
+}
 
 // Staff: mute or unmute someone for the whole server (the server checks the rank again).
 const canServerMute = (uid) => { const u = S.users.get(uid); return !!u && uid !== S.me && staff() && rank(me()) > rank(u); };
@@ -2857,7 +2875,7 @@ async function tuneNow(p) {
 // network; a slow one adds delay (see media-worker.js and src/media.rs).
 const HUB_OLD = 'This browser cannot show or send camera and screen sharing. Use the Spot program, Chrome or Edge.';
 const hub = { w: null, v: null, shows: new Map(), ears: new Map(), stats: null, voiceStats: null, notes: new Map(),
-  link: null, voiceLink: null, recovering: new Set() };
+  link: null, voiceLink: null, recovering: new Set(), audience: null };
 const hubUrl = () => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/media';
 // Whether the worker can hand finished pictures straight to the player.
 const hubDirect = () => !!window.MediaStreamTrackGenerator && 'rotation' in VideoFrame.prototype;
@@ -2879,7 +2897,10 @@ function hubClose() {
   if (hub.mic) { hub.mic(); hub.mic = null; }
   if (hub.v) hub.v.postMessage({ t: 'close' });
   hub.w = hub.v = hub.stats = hub.voiceStats = null;
-  hub.link = hub.voiceLink = null;
+  hub.link = hub.voiceLink = hub.audience = null;
+  V.panel?.close();
+  closePip();
+  V.viewQuality.clear();
   hub.recovering.clear();
   V.watching.cam.clear(); V.watching.screen.clear();
   for (const k of [...hub.shows.keys()]) hubDrop(k);
@@ -2889,7 +2910,17 @@ function hubClose() {
 // Switching to chat pauses pictures but keeps the sound of chosen shares.
 function hubView() {
   if (hub.w) hub.w.postMessage({ t: 'view', on: V.stage, visible: !document.hidden,
+    quality: Object.fromEntries(V.viewQuality),
+    pip: V.pip && (V.pip.native || !document.hidden) ? V.pip.key : null,
     watch: { cam: [...V.watching.cam], screen: [...V.watching.screen] } });
+}
+const VIEW_TIERS = ['Original', '720p', '360p'];
+function setViewQuality(uid, what, quality) {
+  if (!hub.w || !V.channel || !isWatching(uid, what) || ![0, 1, 2].includes(quality)) return;
+  const key = uid + '|' + what;
+  if (quality) V.viewQuality.set(key, quality); else V.viewQuality.delete(key);
+  hubView();
+  renderStage();
 }
 function isWatching(uid, what) { return V.watching[what].has(uid); }
 function setWatching(uid, what, on) {
@@ -2904,8 +2935,12 @@ function setWatching(uid, what, on) {
 }
 function stopWatching(uid, what) {
   V.watching[what].delete(uid);
-  hub.recovering.delete(uid + '|' + what);
-  hubDrop(uid + '|' + what);
+  const key = uid + '|' + what;
+  V.viewQuality.delete(key);
+  if (V.panel?.key === key) V.panel.close();
+  if (V.pip?.key === key) closePip();
+  hub.recovering.delete(key);
+  hubDrop(key);
   const k = (what === 'cam' ? 'u' : 's') + uid, tile = V.tiles.get(k);
   if (tile) {
     clearTimeout(tile.single);
@@ -2997,8 +3032,18 @@ function hubMessage(m) {
   const k = m.uid + '|' + (m.kind === 1 ? 'cam' : 'screen');
   if (m.t === 'link') {
     hub.link = m.state;
-    if (hub.link !== 'connected') hub.stats = null;
+    if (hub.link !== 'connected') hub.stats = hub.audience = null;
     renderStage();
+  } else if (m.t === 'audience') {
+    hub.audience = m;
+    renderStage();
+  } else if (m.t === 'qualityerror') {
+    const what = m.kind === 1 ? 'cam' : 'screen';
+    if (!m.quality || V.viewQuality.get(k) !== m.quality || !isWatching(m.uid, what)) return;
+    setViewQuality(m.uid, what, 0);
+    const reason = VIEW_TIERS[m.quality] + ' isn’t available for ' + uname(m.uid) + '’s ' + (m.kind === 1 ? 'camera' : 'screen') + '. Switched to Original.';
+    if (V.panel?.key === k) V.panel.notice.textContent = reason;
+    else toast(reason);
   } else if (m.t === 'recovering' || m.t === 'resumed') {
     if (!isWatching(m.uid, m.kind === 1 ? 'cam' : 'screen')) return;
     if (m.t === 'recovering') hub.recovering.add(k); else hub.recovering.delete(k);
@@ -3015,6 +3060,7 @@ function hubMessage(m) {
       const draw = c.getContext('2d', { alpha: false, desynchronized: true });
       hub.shows.set(k, { c, draw, stream: c.captureStream() });
     }
+    if (V.pip?.key === k) bindPip(V.pip);
     renderStage();
   } else if (m.t === 'pic') {
     const s = hub.shows.get(k), f = m.frame;
@@ -3063,12 +3109,13 @@ function hubDrop(k, quiet) {
   }
 }
 // Forgets pictures of people who left or turned theirs off.
-function hubTidy() {
+function hubTidy(before) {
   // A later share, even from the same person, needs a new choice.
   let changed = false;
   for (const what of ['cam', 'screen']) for (const uid of V.watching[what]) {
     const v = vstate(uid);
-    if (v?.channel === V.channel && (what === 'cam' ? v.video : v.screen)) continue;
+    const prior = before?.get(uid)?.[what + '_id'];
+    if (v?.channel === V.channel && (what === 'cam' ? v.video : v.screen) && (!prior || prior === v[what + '_id'])) continue;
     stopWatching(uid, what);
     changed = true;
   }
@@ -3537,8 +3584,209 @@ function toggleQuality(btn) {
 
 // ---- call view (stage) ----
 // Shows the call view in place of the chat, or the chat again.
+// Native modal behavior keeps focus, Escape and Android Back inside the
+// controls even when the player is in browser full screen.
+function callPanel(title, anchor, key = null) {
+  V.panel?.close();
+  closePop(); closeQuality();
+  const body = h('div', { class: 'stack' });
+  const close = () => {
+    if (V.panel !== panel) return;
+    V.panel = null;
+    sheet.close();
+    sheet.remove();
+    if (anchor?.isConnected) anchor.focus({ preventScroll: true });
+  };
+  const panel = V.panel = { body, close, key };
+  const sheet = h('dialog', { class: 'glass dialog call-sheet', 'aria-label': title,
+    oncancel: (e) => { e.preventDefault(); close(); },
+    onclick: (e) => {
+      if (e.target !== sheet) return;
+      const r = sheet.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) close();
+    } },
+    h('header', null, h('h3', null, title),
+      h('button', { type: 'button', class: 'ibtn', 'aria-label': 'Close', onclick: close }, icon('x'))), body);
+  $('#layer').append(sheet);
+  sheet.showModal();
+  return panel;
+}
+
+function callSwitch(label, detail, checked, change) {
+  const input = h('input', { type: 'checkbox', class: 'switch', role: 'switch', checked,
+    onchange: () => change(input.checked) });
+  return h('label', { class: 'set-row' }, h('span', { class: 'set-text' }, h('b', null, label), h('small', null, detail)), input);
+}
+function openAudio() {
+  const panel = callPanel('Call audio', CTRL.audio);
+  panel.body.append(
+    h('div', null, volumeControl('Playback volume', callVolume(), setCallVolume),
+      h('p', null, 'Adjusts voices and screen sound on this device.')),
+    callSwitch('Deafen', 'Silences the call and mutes your mic.', V.deaf, toggleDeaf),
+    h('button', { type: 'button', class: 'btn', onclick: openShortcuts }, icon('keyboard', 17), 'Keyboard shortcuts'));
+}
+
+const CALL_KEYS = {
+  m: ['Mute or unmute mic', toggleMute],
+  d: ['Deafen or undeafen', toggleDeaf],
+  c: ['Toggle camera', camToggle],
+  s: ['Start or stop sharing', screenToggle],
+  a: ['Call audio', openAudio],
+  i: ['Connection diagnostics', showDiagnostics],
+};
+function openShortcuts() {
+  const panel = callPanel('Keyboard shortcuts', CTRL.audio);
+  const line = (label, keys) => h('div', { class: 'row' }, h('span', { class: 'grow' }, label), keys.map((k) => h('kbd', null, k)));
+  for (const [key, [label]] of Object.entries(CALL_KEYS)) panel.body.append(line(label, ['Shift', key.toUpperCase()]));
+  panel.body.append(line('Keyboard shortcuts', ['?']), h('p', null, 'Available in the call view while no menu is open.'));
+}
+function callKey(e) {
+  if (!V.stage || !V.channel || e.repeat || e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey
+      || V.panel || $('#layer').children.length || e.target.closest?.('input, textarea, select, [contenteditable], [role="textbox"]')) return;
+  const key = e.key.toLowerCase();
+  if (key === 'i' && (document.fullscreenElement || V.full)) return; // diagnostics sits outside full screen
+  const run = key === '?' ? openShortcuts : e.shiftKey && CALL_KEYS[key]?.[1];
+  if (!run) return;
+  e.preventDefault();
+  run();
+}
+
+function openPlayback(t) {
+  const { uid, what, streamKey } = t;
+  const screen = what === 'screen', sound = heardOf(uid);
+  const panel = callPanel(screen ? 'Screen playback' : 'Camera playback', t.playbackBtn, streamKey);
+  const choices = h('fieldset', { class: 'view-quality' }, h('legend', null, 'Quality for you'));
+  const detail = ['As shared', 'Up to 30 fps', 'Up to 15 fps'];
+  for (const [tier, label] of VIEW_TIERS.entries()) {
+    const radio = h('input', { type: 'radio', name: 'quality', value: tier, checked: tier === (V.viewQuality.get(streamKey) || 0),
+      onchange: () => {
+        panel.notice.textContent = '';
+        if (radio.checked) setViewQuality(uid, what, tier);
+      } });
+    choices.append(h('label', null, radio, h('b', null, label), h('small', null, detail[tier])));
+  }
+  panel.notice = h('p', { role: 'status' });
+  panel.body.append(choices, panel.notice);
+  if (screen) panel.body.append(
+    h('div', null, volumeControl('Screen volume', sound.svol, (svol) => { setHeard(uid, { svol }); applyHearing(); })),
+    callSwitch('Mute screen sound', 'You’ll still hear their voice.', sound.smute, (smute) => { setHeard(uid, { smute }); applyHearing(); }));
+  const float = h('button', { type: 'button', class: 'btn',
+    onclick: () => { panel.close(); startPip(t, true); } }, icon('pip', 17), 'Float in Spot');
+  panel.body.append(float);
+  panel.refresh = () => {
+    choices.querySelectorAll('input').forEach((r) => { r.checked = Number(r.value) === (V.viewQuality.get(streamKey) || 0); });
+    float.disabled = !hubStream(uid, what);
+  };
+  panel.refresh();
+}
+
+function viewers(what) {
+  return hub.audience?.[what]?.filter(({ user }) => user !== S.me && vstate(user)?.channel === V.channel && S.users.has(user));
+}
+function openViewers(t) {
+  const panel = callPanel(t.what === 'screen' ? 'Screen viewers' : 'Camera viewers', t.viewerBtn, t.streamKey);
+  const list = h('div', { class: 'viewers', 'aria-live': 'polite' });
+  panel.body.append(list);
+  panel.refresh = () => {
+    const audience = viewers(t.what);
+    if (!audience?.length) {
+      const empty = hub.link === 'reconnecting' ? 'Reconnecting…' : hub.link === 'connecting' ? 'Connecting…' : 'Viewer list unavailable.';
+      list.replaceChildren(h('p', null, audience ? 'No one is watching yet.' : empty));
+      return;
+    }
+    list.replaceChildren(...audience.map(({ user, quality, paused }) => {
+      const status = paused ? t.what === 'screen' ? 'Sound only' : 'Paused' : 'Watching · ' + VIEW_TIERS[quality];
+      return h('div', { class: 'row' }, avatar(S.users.get(user)), h('b', { class: 'grow' }, uname(user)),
+        h('small', { class: paused ? '' : 'live' }, status));
+    }));
+  };
+  panel.refresh();
+}
+
+// One player, always muted. Voice and screen sound continue through the
+// existing mixer, including each person's local mute and gain.
+function bindPip(p) {
+  p.video.srcObject = hubStream(p.tile.uid, p.tile.what);
+  p.video.play().catch(() => {});
+}
+function closePip() {
+  const p = V.pip;
+  if (!p) return;
+  V.pip = null;
+  if (p.native) {
+    p.video.removeEventListener('leavepictureinpicture', p.leave);
+    if (document.pictureInPictureElement === p.video) document.exitPictureInPicture().catch(() => {});
+  } else {
+    p.video.srcObject = null;
+    p.el.remove();
+    window.removeEventListener('resize', p.fit);
+  }
+  p.tile.pipBtn.classList.remove('active');
+  p.tile.pipBtn.setAttribute('aria-pressed', 'false');
+  hubView();
+}
+async function startPip(t, float = false) {
+  if (!isWatching(t.uid, t.what) || !hubStream(t.uid, t.what)) return;
+  const same = V.pip?.tile === t;
+  closePip();
+  if (same && !float) return;
+  if (isFull(t)) leaveFull(t);
+  const p = V.pip = { tile: t, key: t.streamKey, video: t.video, native: false };
+  if (!float && document.pictureInPictureEnabled && t.video.requestPictureInPicture) {
+    p.native = true;
+    p.leave = () => { if (V.pip === p) closePip(); };
+    t.video.addEventListener('leavepictureinpicture', p.leave);
+    try {
+      await t.video.requestPictureInPicture();
+      // The watch could have ended while the system window was opening.
+      if (V.pip !== p) {
+        if (document.pictureInPictureElement === t.video && V.pip?.video !== t.video) document.exitPictureInPicture().catch(() => {});
+        return;
+      }
+      t.pipBtn.classList.add('active');
+      t.pipBtn.setAttribute('aria-pressed', 'true');
+      hubView();
+      return;
+    } catch {
+      t.video.removeEventListener('leavepictureinpicture', p.leave);
+      if (V.pip !== p) return;
+      p.native = false;
+    }
+  }
+  // Desktop WebViews and some browsers lack system PiP. Keep only this
+  // subscription visible in chat and let the user drag it clear of messages.
+  const button = (label, ic, fn) => h('button', { type: 'button', class: 'ibtn', title: label, 'aria-label': label, onclick: fn }, icon(ic));
+  p.video = h('video', { muted: true, playsInline: true, autoplay: true });
+  p.video.muted = true;
+  p.el = h('aside', { class: 'float-player', 'aria-label': 'Picture-in-picture' },
+    p.video, h('div', { class: 'row' },
+      h('span', { class: 'grow' }, uname(t.uid) + (t.what === 'screen' ? '’s screen' : '’s camera')),
+      button('Return to call', 'fullscreen', () => { V.focus = t.k; showStage(true); t.el.focus(); }),
+      button('Stop watching', 'x', () => setWatching(t.uid, t.what, false))));
+  document.body.append(p.el);
+  const move = (x, y) => {
+    const title = parseFloat(getComputedStyle(document.body).getPropertyValue('--titlebar')) || 0;
+    p.el.style.left = Math.max(6, Math.min(x, window.innerWidth - p.el.offsetWidth - 6)) + 'px';
+    p.el.style.top = Math.max(title + 6, Math.min(y, window.innerHeight - p.el.offsetHeight - 6)) + 'px';
+  };
+  p.fit = () => move(p.el.offsetLeft, p.el.offsetTop);
+  window.addEventListener('resize', p.fit);
+  p.fit();
+  p.el.onpointerdown = (e) => {
+    if (!e.isPrimary || e.button || e.target.closest('button')) return;
+    const x = e.clientX - p.el.offsetLeft, y = e.clientY - p.el.offsetTop;
+    p.el.setPointerCapture(e.pointerId);
+    p.el.onpointermove = (ev) => { if (ev.pointerId === e.pointerId) move(ev.clientX - x, ev.clientY - y); };
+    p.el.onlostpointercapture = () => { p.el.onpointermove = null; };
+  };
+  bindPip(p);
+  openChannel(S.cur);
+}
+
 function setStage(on) {
   on = !!(on && V.channel);
+  if (!on) V.panel?.close();
+  if (on && V.pip && !V.pip.native) closePip();
   if (!on) closeQuality();
   if (!on && ST.close) ST.close();
   if (V.stage !== on) for (const t of V.tiles.values()) resetPlayback(t);
@@ -3557,6 +3805,8 @@ function showStage(on) {
 function dropTile(k) {
   const t = V.tiles.get(k);
   if (!t) return;
+  if (V.panel && V.panel.key === t.streamKey) V.panel.close();
+  if (V.pip?.tile === t) closePip();
   if (isFull(t)) leaveFull(t);
   clearTimeout(t.idle); clearTimeout(t.single);
   resetPlayback(t);
@@ -3650,7 +3900,7 @@ function tileTouch(t) {
   const { el } = t, pts = new Map(); // fingers on the picture
   let dragged = false, start = null, touch = false, shown = false, tapped = -1e9;
   // (Not "contains": a button that changes its icon has let go of the one that was clicked.)
-  const own = (e) => e.composedPath().includes(t.tools) || e.composedPath().includes(t.watch);
+  const own = (e) => e.composedPath().some((node) => node === t.tools || node === t.watch || node === t.viewerBtn);
   const middle = () => {
     const [a, b] = [...pts.values()];
     return b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) } : { x: a.x, y: a.y, d: 0 };
@@ -3737,12 +3987,22 @@ function tile(k, uid, f) {
     const tool = (cls, ic, text, fn) => { const b = h('button', { class: 'ibtn ' + cls, type: 'button', onclick: fn }); setBtn(b, ic, text); return b; };
     const zoomOut = h('button', { class: 'ibtn zoom', type: 'button', title: 'Zoom out', hidden: true, onclick: () => setZoom(t, 1) });
     const fs = tool('fs', 'fullscreen', 'Full screen', () => fullscreen(t));
-    const tools = h('div', { class: 'tile-tools' }, zoomOut, tool('turn', 'rotate', 'Rotate', () => turnTile(t)), fs);
+    const playbackBtn = !mine && tool('playback', 'sliders', 'Playback settings', () => openPlayback(t));
+    const pipBtn = !mine && tool('pip', 'pip', 'Picture-in-picture', () => startPip(t));
+    if (!mine) {
+      playbackBtn.setAttribute('aria-haspopup', 'dialog');
+      playbackBtn.append(h('span'));
+      pipBtn.setAttribute('aria-pressed', 'false');
+    }
+    const viewerBtn = mine && h('button', { class: 'tile-viewers', type: 'button', 'aria-haspopup': 'dialog',
+      onclick: () => openViewers(t) }, icon('eye', 16), h('span'));
+    const tools = h('div', { class: 'tile-tools' }, playbackBtn, pipBtn, zoomOut, tool('turn', 'rotate', 'Rotate', () => turnTile(t)), fs);
     const watch = !mine && h('button', { class: 'btn tile-watch', type: 'button',
       onclick: () => setWatching(uid, what, !isWatching(uid, what)) });
     const waiting = !mine && h('span', { class: 'tile-waiting', role: 'status' }, 'Connecting…');
     el.append(video, av, label, stats);
     if (watch) el.append(watch, waiting);
+    if (viewerBtn) el.append(viewerBtn);
     el.append(tools);
     if (!screen && !mine) {
       // Volume and mute for this person.
@@ -3750,7 +4010,8 @@ function tile(k, uid, f) {
         onclick: (e) => { e.stopPropagation(); openPop(uid, more); } }, icon('more', 16));
       tools.append(more);
     }
-    t = { k, el, video, av, label, quality, stats, tools, fs, zoomOut, watch, waiting, key: '' };
+    t = { k, uid, what, streamKey: uid + '|' + what, el, video, av, label, quality, stats, tools, fs, zoomOut,
+      watch, waiting, playbackBtn, pipBtn, viewerBtn, key: '' };
     V.tiles.set(k, t);
     setZoom(t, 1); shape(t); tileTouch(t);
     video.addEventListener('resize', () => {
@@ -3771,10 +4032,26 @@ function tile(k, uid, f) {
   t.el.classList.toggle('empty', !stream);
   t.av.hidden = !!stream || watching;
   if (t.watch) {
+    t.playbackBtn.hidden = !watching;
+    t.pipBtn.hidden = !watching || !stream;
+    if (watching) {
+      const tier = VIEW_TIERS[V.viewQuality.get(t.streamKey) || 0];
+      t.playbackBtn.lastElementChild.textContent = tier;
+      t.playbackBtn.title = 'Playback quality' + (screen ? ' and sound' : '') + ' · ' + tier;
+      t.playbackBtn.setAttribute('aria-label', t.playbackBtn.title);
+    }
     t.watch.hidden = !offered;
     const retry = hub.link === 'reconnecting' || hub.recovering.has(uid + '|' + what);
     t.waiting.hidden = !watching || (!!stream && !retry);
     t.waiting.textContent = hub.link === 'reconnecting' ? 'Reconnecting…' : retry ? 'Recovering video…' : 'Connecting…';
+  } else {
+    t.viewerBtn.hidden = !stream;
+    if (stream) {
+      const count = viewers(what)?.filter((v) => !v.paused).length;
+      t.viewerBtn.lastElementChild.textContent = count ?? '–';
+      t.viewerBtn.title = (screen ? 'Screen viewers' : 'Camera viewers') + (count == null ? ' · Unavailable' : ' · ' + count + ' watching');
+      t.viewerBtn.setAttribute('aria-label', t.viewerBtn.title);
+    } else if (V.panel?.key === t.streamKey) V.panel.close();
   }
   const name = uname(uid);
   const u = S.users.get(uid);
@@ -3847,6 +4124,7 @@ function renderStage() {
     vb.setAttribute('aria-pressed', String(only));
   }
   fitGrid();
+  V.panel?.refresh?.();
   statsLoop();
 }
 
@@ -3955,7 +4233,8 @@ function pictureText(video) {
 function statsLines(v) {
   const span = (text, cls) => h('span', { class: cls || '' }, text);
   const lines = [], pic = v.picture;
-  if (pic && pic.w) {
+  if (pic?.idle) lines.push([span('Waiting for viewers')]);
+  else if (pic && pic.w) {
     lines.push([span(pic.w + '×' + pic.h), ' · ', span(fpsText(pic.fps) + (pic.local ? ' encoded' : pic.fallback ? ' delivered' : ' displayed'),
       grade(pic.want && pic.fps != null ? pic.want - pic.fps : null, 2, 8))]);
     lines.push([span(mbps(pic.bps)), ...(pic.delay == null ? [] : [' · ', span(secsText(pic.delay) + ' delay', grade(pic.delay, 600, 2500))])]);
@@ -4014,9 +4293,9 @@ async function statsTick() {
         picture = { ...sample, local: mine, fps: fallback ? sample.fps : fps, fallback };
       }
       if (screen) {
-        const text = pictureText(picture);
+        const text = picture?.idle ? 'Waiting for viewers' : pictureText(picture);
         t.quality.hidden = prefs.stats || !text;
-        t.quality.textContent = text && (mine ? 'Sending ' : '') + text;
+        t.quality.textContent = text && (mine && !picture?.idle ? 'Sending ' : '') + text;
       }
       if (!prefs.stats) continue;
       let voice = null;
@@ -4072,13 +4351,17 @@ function diagnosticSections(video, peers, relay) {
       const mine = uid === S.me, key = uid + '|' + what;
       const s = (mine ? video.sending[screen ? 2 : 1] : video.showing[key]) || {};
       const size = s.w && s.h ? s.w + '×' + s.h : 'Waiting';
-      const rows = [
+      const rows = mine && s.idle ? [['Video', 'Waiting for viewers'], ['Captured', fps(s.fresh)]] : [
         ['Resolution', hub.recovering.has(key) ? 'Recovering' : size],
-        ['Video bitrate', mbps(s.bps)], [mine ? 'Peak encode lag' : 'Playback delay', ms(mine ? s.lag : s.delay)],
+        [mine ? 'Total video upload' : 'Video bitrate', mbps(s.bps)], [mine ? 'Peak encode lag' : 'Playback delay', ms(mine ? s.lag : s.delay)],
         ['Captured', fps(mine ? s.fresh : s.captured)], ['Encoded', fps(mine ? s.fps : s.encoded)],
       ];
-      if (mine) rows.push(['Target', s.want === 0 ? 'Source' : fps(s.want)]);
+      if (mine) {
+        if (!s.idle && s.quality != null) rows.push(['Highest quality', VIEW_TIERS[s.quality]]);
+        if (!s.idle) rows.push(['Target', s.want === 0 ? 'Source' : fps(s.want)]);
+      }
       else {
+        rows.push(['Playback choice', VIEW_TIERS[V.viewQuality.get(key) || 0]]);
         const t = V.tiles.get((screen ? 's' : 'u') + uid);
         rows.push(['Displayed', fps(s.w && !hub.recovering.has(key) ? t?.playback?.fps : null)], ['Delivered', fps(s.fps)],
           ['Buffer stalls', s.stalls ?? '–'], ['Refresh attempts', video.refreshes?.[key] ?? '–']);
@@ -4228,17 +4511,22 @@ function wire() {
   // Call buttons: the stage's control bar and the sidebar's voice dock.
   const cbtn = (cls, onclick) => h('button', { class: cls, type: 'button', onclick });
   CTRL.mic = cbtn('cbtn', toggleMute);
+  CTRL.audio = cbtn('cbtn', openAudio);
+  CTRL.audio.setAttribute('aria-haspopup', 'dialog');
   CTRL.cam = cbtn('cbtn', camToggle);
   CTRL.screen = cbtn('cbtn', screenToggle);
   CTRL.quality = cbtn('cbtn', () => toggleQuality(CTRL.quality));
   CTRL.flip = cbtn('cbtn', camFlip);
   setBtn(CTRL.flip, 'flip', 'Flip camera');
-  setBtn(CTRL.quality, 'sliders', 'Video quality');
+  setBtn(CTRL.quality, 'sliders', 'Camera and sharing quality');
+  for (const [button, key] of [[CTRL.mic, 'M'], [CTRL.audio, 'A'], [CTRL.cam, 'C'], [CTRL.screen, 'S']]) {
+    button.setAttribute('aria-keyshortcuts', 'Shift+' + key);
+  }
   CTRL.quality.setAttribute('aria-haspopup', 'dialog');
   CTRL.quality.setAttribute('aria-expanded', 'false');
   const leave = cbtn('cbtn leave', voiceLeave);
   setBtn(leave, 'leave', 'Leave call');
-  $('#callBar').append(CTRL.mic, CTRL.cam, CTRL.flip, CTRL.screen, CTRL.quality, leave);
+  $('#callBar').append(CTRL.mic, CTRL.audio, CTRL.cam, CTRL.flip, CTRL.screen, CTRL.quality, leave);
   CTRL.dockName = h('span');
   CTRL.dockCam = cbtn('ibtn', camToggle);
   CTRL.dockScreen = cbtn('ibtn', screenToggle);
@@ -4253,6 +4541,7 @@ function wire() {
   $('#diagnostics').onclick = showDiagnostics;
   $('#onlyVideo').onclick = () => { prefs.onlyVideo = !prefs.onlyVideo; applyPrefs(); renderStage(); };
   if (window.ResizeObserver) new ResizeObserver(() => fitGrid()).observe($('#stageTiles'));
+  document.addEventListener('keydown', callKey);
   document.addEventListener('keydown', (e) => {
     // Escape leaves focus mode, unless a dialog is open (it closes that instead).
     // In full screen, Escape only leaves full screen.
@@ -4281,7 +4570,7 @@ function wire() {
   $('#serverBtn').onclick = serverDialog;
   $('#prefsBtn').onclick = () => settingsDialog();
   $('#micBtn').onclick = toggleMute;
-  $('#deafBtn').onclick = () => { V.deaf = !V.deaf; applyVoiceState(); };
+  $('#deafBtn').onclick = toggleDeaf;
   $('#membersBtn').onclick = () => {
     // Same breakpoint as the .show-members rule in style.css.
     if (matchMedia('(max-width: 880px), (max-height: 500px) and (pointer: coarse)').matches) $('#app').classList.toggle('show-members');

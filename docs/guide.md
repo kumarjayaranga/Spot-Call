@@ -191,12 +191,31 @@ processor time. Your voice is not sent anywhere for this.
 300% or to **Mute for me**. Both are remembered on this device for each
 person. Above 100% a limiter keeps loud voices from crackling.
 
-**Mute for everyone.** Owners and admins see one more switch there. It
-mutes that person for the whole server until an admin turns it off:
-their microphone and shared computer sound are not sent, they cannot
-unmute themselves, and every other member's program also silences them.
-Admins can mute members; only the owner can mute an admin. The server
-remembers who is muted until it is restarted.
+**Call audio** in the call controls adjusts the whole call. Use **Deafen**
+to silence playback and mute your microphone. To turn down a shared game
+while keeping the player's voice, open **Screen playback** on that video
+and change **Screen volume** or **Mute screen sound**.
+
+**Mute for everyone.** Owners and admins see one more switch in a person's
+volume controls. It mutes that person for the whole server until an admin
+turns it off. Their microphone and shared computer sound are silenced.
+They cannot unmute themselves. Admins can mute members. Only the owner
+can mute an admin. The server remembers who is muted until it is restarted.
+
+### Keyboard shortcuts
+
+These work in the call view. Spot ignores them while you type or use a
+menu or dialog. Press **?** or choose **Call audio → Keyboard shortcuts**
+to see the list.
+
+| Keys | Action |
+| --- | --- |
+| Shift + M | Mute or unmute the microphone |
+| Shift + D | Deafen or undeafen |
+| Shift + C | Turn the camera on or off |
+| Shift + S | Start or stop sharing your screen |
+| Shift + A | Open Call audio |
+| Shift + I | Open connection diagnostics |
 
 ## Video and screen share quality
 
@@ -206,6 +225,37 @@ or tap it to reveal **Stop watching** (×). This also stops that screen's
 sound. You stay in voice and can keep watching other tiles. Opening chat
 pauses the picture but keeps the sound of the shares you chose. When a
 person ends a share, their next share waits for you to start watching again.
+
+### Choose your playback quality
+
+Open **Screen playback** or **Camera playback** on a video you watch.
+**Quality for you** applies to this stream alone. Your other videos and
+everyone else's choices stay the same.
+
+| Choice | Picture | When to use it |
+| --- | --- | --- |
+| Original (default) | As sent, including Source quality | Read small text or follow fast movement |
+| 720p | Up to 1280×720 at 30 FPS | Reduce data use on a laptop or phone |
+| 360p | Up to 640×360 at 15 FPS | Watch on a limited connection |
+
+Spot preserves the aspect ratio, including portrait video. A smaller
+source stays small. If a sender cannot produce your selected quality, Spot
+switches to Original and tells you. You can stop watching to save data.
+
+**Picture-in-picture** opens the video in a separate player when your
+browser supports it. Use **Float in Spot** in the playback menu to keep
+watching over chat. This is also the fallback when a separate window is
+unavailable. While in chat, only the floating picture stays active. A
+hidden browser tab pauses all pictures except a native picture-in-picture
+window. Voice and selected screen sound continue when the browser allows.
+
+**Who is watching?** Select the eye on your own camera or shared screen
+to see names and playback choices. The count includes active video
+subscriptions. Paused cameras and people keeping a screen's sound in chat
+are listed separately. The list reports what Spot is sending. It cannot
+tell whether a viewer has muted their speakers.
+
+### Reconnecting and recovering video
 
 If the connection to the room drops, Spot tries to rejoin voice for up to
 45 seconds. **Cancel** stops this attempt. Your mute and deafen settings
@@ -218,6 +268,8 @@ Spot requests a fresh frame for that stream. **Recovering video…** means
 it is waiting for playback to restart. You can still stop watching. A
 screen with no movement can still be sending frames and needs no recovery.
 
+### Sender quality and bandwidth
+
 The sender chooses the resolution, frame rate and how to handle a slow
 connection under **Delay** in Settings → Video or in the **Video quality**
 menu in the call.
@@ -228,24 +280,22 @@ menu in the call.
 | Up to 10 seconds (the default) | Every picture stays sharp and arrives later, at most 10 seconds. |
 | Up to 30 seconds | The same, at most 30 seconds. |
 
-The choice is made by the person who sends, for everyone who watches. With
-No delay, one viewer on a slow connection makes the picture less sharp for
-all of them. More about the other two:
+The sender's delay setting applies to every quality. A slow viewer can
+fall behind or jump forward without lowering everyone else's quality.
+The sender's own upload and processing capacity still affect all viewers.
+Voice stays live.
 
-- Your PC encodes each picture once, with a fixed sharpness, and uses as
-  much bandwidth as that takes. A still screen needs next to nothing, a
-  fast game at 1440p tens of Mbit/s, 4K at 60 FPS up to about 100.
-- Nothing is dropped when the network is slow. The picture arrives later
-  instead, and the tile shows how far behind it is once that is more than
-  a second. Voice stays live.
-- Someone further behind than that jumps forward to the present, and
-  both of you get a note. Then the connection is too slow for the chosen
-  quality, and a lower setting or No delay fits better.
+Spot uploads one copy of each quality currently in use. For example, three
+people watching at 720p share one upload. A fourth watching Original adds
+one more encode and upload. Each viewer downloads only the selected video.
+The host needs enough upload for all outgoing copies. Screen audio travels
+once to the host while anyone subscribes to the screen, including sound
+only. With no viewers, Spot pauses video upload and keeps local capture
+ready. **Waiting for viewers** means the camera or share is still on.
 
-You send your picture once, to the host, and the host passes it on to
-every viewer. So the host needs the fastest upload: the bandwidth of the
-picture times the number of people on other networks who watch. Only
-people with the call view open get the picture.
+Sender stats show the highest active quality and the combined video
+bitrate across active qualities. Reduced qualities refresh still pictures
+less often. The FPS on a still screen can be lower than the selected limit.
 
 When two PCs cannot connect directly and everything takes a public relay
 (about 100 KB/s in our test), there is far too little room for sharp video.
